@@ -25,13 +25,13 @@
 - 评论编辑与发送、回复的界面和流程已经实现，但设备端的完整验证还不充分；公开发送前请自行确认内容。
 - B 站接口为网页端非官方接口，可能触发风控（如 `-352`、`-412`）或随官方调整而失效。请使用自己的账号，并遵守哔哩哔哩的用户协议。
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
-- 应用运行依赖 NanoApps 固件与可用的网络连接（Wi‑Fi / 蓝牙网络共享）。
+- 应用运行依赖 NanoApps 固件、**NanoNET 服务**与 **BT PAN** 设置 App（NanoNET 提供，用于蓝牙 PAN 网络共享上网），以及可用的移动网络连接。
 
 当前源码对应构建 48（`BiliMusic.nanoapp`，**230,716 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic` 与用户提供的 B 站 + 音乐气泡图标（透明底，可见区域与 BT PAN 图标对齐）。
 
 ## 安装
 
-1. 确保 iPod 已经安装 [NanoApps](https://github.com/nfzerox/NanoApps) 并可以运行其他自制 App。
+1. 确保 iPod 已经安装 [NanoApps](https://github.com/nfzerox/NanoApps) 并可以运行其他自制 App；同时安装 [NanoNET](https://github.com/NGF-ME/NanoNET) 提供的 **NanoNET 服务**与 **BT PAN** 设置 App（BiliMusic 通过它们连接 B 站，属于运行时依赖）。首次使用先在手机上打开蓝牙网络共享，在 iPod 上打开 BT PAN，点 Scan 配对手机，显示 Online 即连接成功。
 2. 将本仓库的 `dist/BiliMusic.nanoapp` 文件夹（或 Release 中 zip 解压出来的同名文件夹）复制到 iPod 的 `Apps/` 目录下，最终结构为：
 
    ```
@@ -105,7 +105,8 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 
 - **Folio 7 / Reader Next**（[wxhwxhwxh2002/nano7-reader](https://github.com/wxhwxhwxh2002/nano7-reader)，作者 wxhwxhwxh2002）——本项目的 RAW_SURFACE 整屏自绘架构、RetailOS 原生字体渲染方案（`rn_platform.h`）、主题 token 与四套日夜配色、界面与交互风格，大量参考并借用了 Folio 7 的实现与设计。没有 Folio 7 就没有现在这个界面。
 - **NanoNCM**（[NGF-ME/NanoNCM](https://github.com/NGF-ME/NanoNCM)，作者 NGF-ME 及贡献者）——运行在 NanoApps 上的网易云音乐客户端；本项目的客户端结构、界面与交互设计、播放和登录流程等大量参考了 NanoNCM 的实现与经验，特此致谢。
-- [NanoApps](https://github.com/nfzerox/NanoApps) —— 让 iPod nano 7 可以运行自制 App 的固件与 SDK（以及 BT PAN 等基础服务）。
+- [NanoApps](https://github.com/nfzerox/NanoApps) —— 让 iPod nano 7 可以运行自制 App 的固件与 SDK。
+- [NanoNET](https://github.com/NGF-ME/NanoNET)（NGF-ME 及贡献者）—— 本项目的**运行时依赖**：蓝牙 PAN 联网（BT PAN 设置 App）与 NanoNET HTTP 服务都由它提供；感谢 NanoNET 让 BiliMusic 能在 iPod 上访问网络。
 - [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。
 - RealNetworks / Helix Community —— 定点 HE-AAC 解码器。
 - [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) —— 二维码生成库。

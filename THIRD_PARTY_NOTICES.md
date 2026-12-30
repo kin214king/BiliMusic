@@ -23,8 +23,11 @@ We are very grateful to these projects and their authors:
   playback/login flows were extensively informed by NanoNCM's implementation
   and experience.
 - **NanoApps** — https://github.com/nfzerox/NanoApps — the firmware/SDK that
-  makes homebrew apps on the iPod nano 7 possible (and provides services such
-  as BT PAN and NanoNET).
+  makes homebrew apps on the iPod nano 7 possible.
+- **NanoNET / BT PAN** — https://github.com/NGF-ME/NanoNET (NGF-ME and
+  contributors) — BiliMusic's runtime networking dependency: the NanoNET
+  service and the BT PAN settings app provide Bluetooth PAN networking and
+  HTTP(S) access. They are not vendored in this repository.
 - **bilibili-API-collect** — https://github.com/SocialSisterYi/bilibili-API-collect
   (SocialSisterYi and contributors) — the community API documentation whose
   parameter and error-code references were used for coin, like, comment and
@@ -45,6 +48,18 @@ We are very grateful to these projects and their authors:
   NanoApps resident firmware. The SDK itself is not included in this
   repository; `biliaac/Makefile` includes `../../sdk/hb_app.mk` when the app is
   placed at `NanoApps/apps/biliaac/`.
+
+## NanoNET / BT PAN (runtime dependency, not vendored)
+
+- Source: https://github.com/NGF-ME/NanoNET
+- BiliMusic depends at runtime on the **NanoNET** HTTP(S) service
+  (`/Library/NanoNet/nanonet.hbapp`) and the **BT PAN** settings app
+  (`Apps/BT PAN.nanoapp`, identity `hb.btpan`), both from NanoNET, to reach
+  Bilibili over Bluetooth PAN tethering.
+- Neither NanoNET nor BT PAN is included in this repository. See NanoNET's
+  README and `THIRD_PARTY_LICENSES` for their own licenses and third-party
+  components (note that NanoNET's README states its bundled btstack is limited
+  to non-commercial use).
 
 ## Helix fixed-point HE-AAC decoder (vendored)
 
