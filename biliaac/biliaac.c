@@ -5273,7 +5273,7 @@ static void draw_feed_list(uint32_t *fb, const bili_palette_t *p, feed_t *f, uin
             return;
         }
         gf_text_mid(fb, 20, gy + 84, 200, 26, s_logged_in ? "还没有收藏的视频" : "登录后同步收藏", RN_FONT_LG, p->ink);
-        gf_text_mid(fb, 20, gy + 114, 200, 22, s_logged_in ? "在播放页点 ☆ 收藏到「iPod」" : "收藏夹与 B 站「iPod」自动同步", RN_FONT_SM, p->muted);
+        gf_text_mid(fb, 20, gy + 114, 200, 22, s_logged_in ? "在播放页点 ★ 收藏到「iPod」" : "收藏夹与 B 站「iPod」自动同步", RN_FONT_SM, p->muted);
         gf_text_mid(fb, 20, gy + 138, 200, 20, s_logged_in ? "与 B 站「iPod」收藏夹自动同步" : "在播放页右上角点 ★ 即可收藏", RN_FONT_XS, p->muted);
         if (s_fav_err[0])
             gf_text_mid(fb, 14, gy + 164, 212, 20, s_fav_err, RN_FONT_XS, p->accent);

@@ -12,7 +12,7 @@
 - **搜索**：支持中文、拼音、英文关键词。末尾连续拼音会查询设备词典并给出候选，支持整词拼音（例如 `fangshi` → 方式）和连续组词；候选为 4×4 网格、每页 16 个，可上页/下页翻页（`shi` 的 38 个候选都能选到“式”）。
 - **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 96 KB Range 流式下载 → Helix 定点 HE-AAC 解码 → 系统 SFX 音频队列。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。
 - **登录**：扫码登录（内置二维码生成）；登录 Cookie 与凭据只保存在设备 `/Data/BiliMusic/auth.txt`。
-- **互动**：点赞、收藏（自动创建并同步 B 站“iPod”收藏夹）、查看评论、写评论和回复（WBI 签名 + CSRF）。
+- **互动**：点赞、收藏（自动创建并同步 B 站“iPod”收藏夹）、查看评论、写评论和回复（WBI 签名 + CSRF）。播放页的点赞、收藏、评论按钮统一为实心官方图标、统一 24px 视觉尺寸；未选中为墨色、已点赞/已收藏为主题强调色。
 - **用户页**：查看 UP 主资料与投稿、关注/取消关注；“我的”页有投稿、收藏、主题与退出登录。
 - **主题**：日间/夜间适配与多套配色主题。
 
@@ -25,7 +25,7 @@
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件与可用的网络连接（Wi‑Fi / 蓝牙网络共享）。
 
-当前发布的可安装包由稳定构建（`BiliMusic.nanoapp`，227,312 B 的可执行文件，2026-12-30 构建）打包，带自定义 identity `hb.bilimusic` 与原创的粉色音符图标。
+当前源码对应构建（`BiliMusic.nanoapp`，226,016 B 的可执行文件，2026-12-30 构建）打包，带自定义 identity `hb.bilimusic` 与原创的粉色音符图标。
 
 ## 安装
 
@@ -93,7 +93,7 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - `qrgen.c`：Project Nayuki 的 QR Code generator，MIT（版权声明保留在文件头）。
 - 运行时依赖的 [NanoApps](https://github.com/nfzerox/NanoApps)（MIT License）不包含在本仓库中。
 - **应用图标**（`assets/icon.png`、`dist/.../icon.bin`）为本项目从零绘制的原创素材（`tools/gen_icon.py`），不是 B 站官方图标。
-- **应用内**的点赞/收藏图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌 SVG 素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。
+- **应用内**的点赞/收藏图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌 SVG 素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。播放页只使用官方实心点赞与实心收藏图标（不使用空心变体），并用墨色/主题强调色区分是否已点赞、已收藏。
 
 详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 

@@ -506,11 +506,11 @@ static void gf_icon_search(uint32_t *fb, int cx, int cy, uint32_t rgb, uint32_t 
 
 static void gf_icon_comment(uint32_t *fb, int cx, int cy, uint32_t rgb, uint32_t bg)
 {
-    gf_rounded_fill(fb, cx - 10, cy - 8, 20, 15, 5, rgb);
-    gf_triangle(fb, cx - 6, cy + 6, cx - 2, cy + 12, cx + 2, cy + 6, rgb);
-    gf_circle(fb, cx - 5, cy - 1, 1, bg);
-    gf_circle(fb, cx, cy - 1, 1, bg);
-    gf_circle(fb, cx + 5, cy - 1, 1, bg);
+    /* Solid speech bubble sized to match the 24x24 action icons.  The dots
+     * are gone so the bar never mixes a black body with light cut-outs. */
+    (void)bg;
+    gf_rounded_fill(fb, cx - 11, cy - 11, 22, 16, 6, rgb);
+    gf_triangle(fb, cx - 6, cy + 3, cx - 2, cy + 11, cx + 3, cy + 4, rgb);
 }
 
 /* Filled thumbs-up; colour (accent vs ink) conveys liked state. */
