@@ -25,9 +25,10 @@ this project. Files in biliaac/ that carry RealNetworks copyright headers (the
 Helix HE-AAC decoder) remain under their original RPSL/RCSL terms; see
 THIRD_PARTY_NOTICES.md and LICENSES/RPSL-1.0.txt. qrgen.c remains under the MIT
 license of its author (Project Nayuki), whose notice is kept in the file
-header. The user-supplied home-screen icon (assets/icon.png,
-assets/icon_source.png, dist/BiliMusic.nanoapp/icon.bin) and the Bilibili-
-derived in-app icon masks, coin glyph and level-badge artwork in
+header. The home-screen icon (assets/icon.png, assets/icon_source.png,
+dist/BiliMusic.nanoapp/icon.bin), modified from the Bilibili International
+edition icon, and the Bilibili-derived in-app icon masks, coin glyph and
+level-badge artwork in
 biliaac/bili_icon_assets.h and biliaac/bili_level_assets.h are based on or
 contain Bilibili marks/artwork owned by Bilibili and are not licensed under
 the MIT License.

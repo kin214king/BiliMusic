@@ -34,10 +34,10 @@ We are very grateful to these projects and their authors:
   other endpoints.
 - **RealNetworks / Helix Community** — the fixed-point HE-AAC decoder.
 - **Project Nayuki** — the QR Code generator library.
-- **DeepSeek (DeepSeek AI coding assistant / DeepSeek Harness)** — the code,
-  UI/icon refinements, debugging and documentation of this project were
-  developed by kin214king in collaboration with DeepSeek's AI coding agent.
-  Our thanks to DeepSeek for its assistance.
+- **Deepseek-一只爱吃大白饭的鱼** — the code, UI/icon refinements,
+  debugging and documentation of this project were developed by kin214king
+  in collaboration with Deepseek-一只爱吃大白饭的鱼. Our thanks for the
+  assistance.
 
 ## NanoApps SDK (runtime/build dependency, not vendored)
 
@@ -98,12 +98,12 @@ We are very grateful to these projects and their authors:
 ## Artwork
 
 - **Home-screen icon** (`assets/icon.png`, `assets/icon_source.png`,
-  `dist/BiliMusic.nanoapp/icon.bin`): artwork supplied by the project author,
-  depicting a pink tile with the "bilibili" wordmark and a music-note speech
-  bubble. The supplied 1254×1254 source (black background) was un-matted to
-  transparent and scaled to an 88×88 visible area at offset (12, 6) in the
-  112×112 NanoApps icon tile, matching the BT PAN icon's footprint. The
-  Bilibili wordmark/logo and related marks belong to Bilibili.
+  `dist/BiliMusic.nanoapp/icon.bin`): modified from the Bilibili
+  International edition app icon (a pink tile with the "bilibili" wordmark
+  and a music-note speech bubble). The 1254×1254 source (black background)
+  was un-matted to transparent and scaled to an 88×88 visible area at offset
+  (12, 6) in the 112×112 NanoApps icon tile, matching the BT PAN icon's
+  footprint. The Bilibili wordmark/logo and related marks belong to Bilibili.
 - **In-app like / favourite / coin glyphs** (`biliaac/bili_icon_assets.h`):
   alpha masks derived from Bilibili's official icon pack (thumbs-up, star and
   coin icons), tinted at draw time.

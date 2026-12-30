@@ -27,7 +27,7 @@
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件、**NanoNET 服务**与 **BT PAN** 设置 App（NanoNET 提供，用于蓝牙 PAN 网络共享上网），以及可用的移动网络连接。
 
-当前源码对应构建 48（`BiliMusic.nanoapp`，**230,716 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic` 与用户提供的 B 站 + 音乐气泡图标（透明底，可见区域与 BT PAN 图标对齐）。
+当前源码对应构建 48（`BiliMusic.nanoapp`，**230,716 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic`；图标由 Bilibili 国际版修改而成（透明底，可见区域与 BT PAN 图标对齐）。
 
 ## 安装
 
@@ -82,7 +82,7 @@ biliaac/                 应用源码（复制到 NanoApps/apps/biliaac 下构�
   bili_wbi.h / bili_md5.h  WBI 签名与 MD5
   utils/                 Helix 解码器头文件
 assets/icon.png          112×112 应用图标（透明底，可见区域 88×88）
-assets/icon_source.png   用户提供的 1254×1254 原始图标（黑底，已去底处理）
+assets/icon_source.png   图标由 Bilibili 国际版修改而来的 1254×1254 源图（黑底，已去底处理）
 dist/BiliMusic.nanoapp/  预构建、可直接安装的包（app.hbapp / manifest.napp / icon.bin）
 tools/build_app_windows.py  Windows 下的单应用构建脚本
 LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
@@ -94,7 +94,7 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - `biliaac/` 中带 RealNetworks 版权声明的 Helix HE-AAC 解码器文件：按 **RPSL-1.0 或 RCSL** 授权，原始文件头完整保留；RPSL-1.0 全文见 [LICENSES/RPSL-1.0.txt](LICENSES/RPSL-1.0.txt)。
 - `qrgen.c`：Project Nayuki 的 QR Code generator，MIT（版权声明保留在文件头）。
 - 运行时依赖的 [NanoApps](https://github.com/nfzerox/NanoApps)（MIT License）不包含在本仓库中。
-- **应用图标**（`assets/icon.png`、`assets/icon_source.png`、`dist/.../icon.bin`）由项目作者提供，包含 B 站字样、音乐气泡等元素；相关商标与美术元素的权利归哔哩哔哩所有，不在 MIT 许可范围内。
+- **应用图标**（`assets/icon.png`、`assets/icon_source.png`、`dist/.../icon.bin`）：图标由 Bilibili 国际版修改而成（去除黑底、透明底，并调整到与 BT PAN 图标相同的大小/位置）；相关商标与美术元素的权利归哔哩哔哩所有，不在 MIT 许可范围内。
 - **应用内**的点赞/收藏/投币图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。
 
 详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
@@ -110,4 +110,4 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。
 - RealNetworks / Helix Community —— 定点 HE-AAC 解码器。
 - [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) —— 二维码生成库。
-- **DeepSeek（DeepSeek AI 编码助手 / DeepSeek Harness）** —— 本项目的代码编写、界面与图标调整、功能调试和文档整理，由作者 kin214king 与 DeepSeek 的 AI 编码助手协作完成；感谢 DeepSeek 模型与工具在本项目中提供的帮助。
+- **Deepseek-一只爱吃大白饭的鱼** —— 本项目的代码编写、界面与图标调整、功能调试和文档整理，由作者 kin214king 与 Deepseek-一只爱吃大白饭的鱼协作完成；感谢 Deepseek-一只爱吃大白饭的鱼在本项目中提供的帮助。
