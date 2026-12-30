@@ -1,0 +1,16 @@
+# App build output / objects
+**/build/
+*.o
+*.reloc.elf
+*.rsp
+
+# Windows build helper scratch space
+tools/scratch/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Python cache
+__pycache__/
+*.pyc
