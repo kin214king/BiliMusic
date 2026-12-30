@@ -10,22 +10,24 @@
 
 - **首页**：推荐、热门、分区、收藏四个标签；封面图下载与本地缓存；列表加载更多。
 - **搜索**：支持中文、拼音、英文关键词。末尾连续拼音会查询设备词典并给出候选，支持整词拼音（例如 `fangshi` → 方式）和连续组词；候选为 4×4 网格、每页 16 个，可上页/下页翻页（`shi` 的 38 个候选都能选到“式”）。
-- **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 96 KB Range 流式下载 → Helix 定点 HE-AAC 解码 → 系统 SFX 音频队列。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。
+- **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 96 KB Range 流式下载 → Helix 定点 HE-AAC 解码 → 系统 SFX 音频队列。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。播放页评论按钮在右上角，点赞、投币、收藏在标题行并排；标题过长时自动横向滚动。
 - **登录**：扫码登录（内置二维码生成）；登录 Cookie 与凭据只保存在设备 `/Data/BiliMusic/auth.txt`。
-- **互动**：点赞、收藏（自动创建并同步 B 站“iPod”收藏夹）、查看评论、写评论和回复（WBI 签名 + CSRF）。
+- **互动**：点赞、投币、收藏（自动创建并同步 B 站“iPod”收藏夹）、查看评论、写评论和回复（WBI 签名 + CSRF）。
+  - **投币采用 15 秒延迟提交**：点击投币只进入等待状态（底部显示倒计时），15 秒内再次点击即可取消，不会向 B 站发请求。等待期间若断网、离开播放页、切歌/停止播放、退出登录、播放器报错或应用被挂起/无响应（帧心跳中断约 1.2 秒），会立即自动取消本次投币。满 15 秒且网络、登录、视频与播放状态都正常时，才真正请求投币接口；若到点时仍无法确认该视频的投币状态，也会取消而不是冒险提交。
 - **用户页**：查看 UP 主资料与投稿、关注/取消关注；“我的”页有投稿、收藏、主题与退出登录。
 - **主题**：日间/夜间适配与多套配色主题。
 
 ## 已知限制 / 状态
 
 - **只播放声音，不显示视频画面**。iPod nano 7 的硬件视频解码尚未接入本应用。
+- 投币的 15 秒延迟/取消逻辑已经实现，但真实向 B 站提交投币的流程尚未在真机上完整验证；实际投币会消耗硬币，请自行确认后再使用。
 - 评论编辑页的拼音候选仍是 5 个（搜索页已经改为分页候选）。
 - 评论编辑与发送、回复的界面和流程已经实现，但设备端的完整验证还不充分；公开发送前请自行确认内容。
 - B 站接口为网页端非官方接口，可能触发风控（如 `-352`、`-412`）或随官方调整而失效。请使用自己的账号，并遵守哔哩哔哩的用户协议。
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件与可用的网络连接（Wi‑Fi / 蓝牙网络共享）。
 
-当前发布的可安装包由稳定构建（`BiliMusic.nanoapp`，227,312 B 的可执行文件，2026-12-30 构建）打包，带自定义 identity `hb.bilimusic` 与原创的粉色音符图标。
+当前源码对应构建 47（`BiliMusic.nanoapp`，**230,468 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic` 与用户提供的 B 站 + 音乐气泡图标（透明底，可见区域与 BT PAN 图标对齐）。
 
 ## 安装
 
@@ -72,17 +74,17 @@
 
 ```
 biliaac/                 应用源码（复制到 NanoApps/apps/biliaac 下构建）
-  biliaac.c              主程序：界面、状态机、B 站 API、播放与评论
+  biliaac.c              主程序：界面、状态机、B 站 API、播放、互动与评论
   ao_sfx.c               PCM 环形队列与系统 SFX 音频输出
   nanonet_client.c       NanoNET 请求封装
   aacdec.c / sbr*.c ...  Helix 定点 HE-AAC 解码器（RealNetworks，见许可证）
   qrgen.c                QR Code 生成器（Project Nayuki，MIT）
   bili_wbi.h / bili_md5.h  WBI 签名与 MD5
   utils/                 Helix 解码器头文件
-assets/icon.png          原创应用图标的 112x112 源图
+assets/icon.png          112×112 应用图标（透明底，可见区域 88×88）
+assets/icon_source.png   用户提供的 1254×1254 原始图标（黑底，已去底处理）
 dist/BiliMusic.nanoapp/  预构建、可直接安装的包（app.hbapp / manifest.napp / icon.bin）
 tools/build_app_windows.py  Windows 下的单应用构建脚本
-tools/gen_icon.py        生成原创应用图标（PNG / NanoApps icon.bin）
 LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 ```
 
@@ -92,13 +94,18 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - `biliaac/` 中带 RealNetworks 版权声明的 Helix HE-AAC 解码器文件：按 **RPSL-1.0 或 RCSL** 授权，原始文件头完整保留；RPSL-1.0 全文见 [LICENSES/RPSL-1.0.txt](LICENSES/RPSL-1.0.txt)。
 - `qrgen.c`：Project Nayuki 的 QR Code generator，MIT（版权声明保留在文件头）。
 - 运行时依赖的 [NanoApps](https://github.com/nfzerox/NanoApps)（MIT License）不包含在本仓库中。
-- **应用图标**（`assets/icon.png`、`dist/.../icon.bin`）为本项目从零绘制的原创素材（`tools/gen_icon.py`），不是 B 站官方图标。
-- **应用内**的点赞/收藏图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌 SVG 素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。
+- **应用图标**（`assets/icon.png`、`assets/icon_source.png`、`dist/.../icon.bin`）由项目作者提供，包含 B 站字样、音乐气泡等元素；相关商标与美术元素的权利归哔哩哔哩所有，不在 MIT 许可范围内。
+- **应用内**的点赞/收藏/投币图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。
 
 详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 致谢
 
-- [NanoApps](https://github.com/nfzerox/NanoApps) — 让 iPod nano 7 可以运行自制 App 的固件与 SDK
-- RealNetworks / Helix Community — 定点 HE-AAC 解码器
-- [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) — 二维码生成库
+吃水不忘挖井人。这个项目站在许多优秀开源工作的肩膀上，特别感谢：
+
+- **Folio 7 / Reader Next**（[wxhwxhwxh2002/nano7-reader](https://github.com/wxhwxhwxh2002/nano7-reader)，作者 wxhwxhwxh2002）——本项目的 RAW_SURFACE 整屏自绘架构、RetailOS 原生字体渲染方案（`rn_platform.h`）、主题 token 与四套日夜配色、界面与交互风格，大量参考并借用了 Folio 7 的实现与设计。没有 Folio 7 就没有现在这个界面。
+- **NanoNCM**（[NGF-ME/NanoNCM](https://github.com/NGF-ME/NanoNCM)，作者 NGF-ME 及贡献者）——运行在 NanoApps 上的网易云音乐客户端；本项目的客户端结构、界面与交互设计、播放和登录流程等大量参考了 NanoNCM 的实现与经验，特此致谢。
+- [NanoApps](https://github.com/nfzerox/NanoApps) —— 让 iPod nano 7 可以运行自制 App 的固件与 SDK（以及 BT PAN 等基础服务）。
+- [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。
+- RealNetworks / Helix Community —— 定点 HE-AAC 解码器。
+- [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) —— 二维码生成库。

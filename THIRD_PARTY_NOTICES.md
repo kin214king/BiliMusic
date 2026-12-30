@@ -4,9 +4,33 @@ BiliMusic is an independent, unofficial project. It is not affiliated with,
 endorsed by, or sponsored by Bilibili (哔哩哔哩), RealNetworks, or the NanoApps
 project. "Bilibili" and "哔哩哔哩" are trademarks of their respective owner.
 
-The original code of BiliMusic is released under the MIT License (see
-`LICENSE`). The following third-party components are included in, or required
-by, this repository:
+The original source code and documentation of BiliMusic are released under the
+MIT License (see `LICENSE`). The following third-party components are included
+in, required by, or were referenced while building this project.
+
+## Acknowledgements and references
+
+We are very grateful to these projects and their authors:
+
+- **Folio 7 / Reader Next** — by wxhwxhwxh2002
+  (https://github.com/wxhwxhwxh2002/nano7-reader). BiliMusic's RAW_SURFACE
+  full-screen drawing architecture, RetailOS native text rendering approach
+  (`rn_platform.h`), theme tokens, the four day/night palettes, and many UI and
+  interaction details were extensively referenced and adapted from Folio 7.
+- **NanoNCM** — by NGF-ME and contributors
+  (https://github.com/NGF-ME/NanoNCM). The NetEase Cloud Music client for
+  NanoApps; BiliMusic's client structure, UI and interaction design, and its
+  playback/login flows were extensively informed by NanoNCM's implementation
+  and experience.
+- **NanoApps** — https://github.com/nfzerox/NanoApps — the firmware/SDK that
+  makes homebrew apps on the iPod nano 7 possible (and provides services such
+  as BT PAN and NanoNET).
+- **bilibili-API-collect** — https://github.com/SocialSisterYi/bilibili-API-collect
+  (SocialSisterYi and contributors) — the community API documentation whose
+  parameter and error-code references were used for coin, like, comment and
+  other endpoints.
+- **RealNetworks / Helix Community** — the fixed-point HE-AAC decoder.
+- **Project Nayuki** — the QR Code generator library.
 
 ## NanoApps SDK (runtime/build dependency, not vendored)
 
@@ -45,7 +69,7 @@ by, this repository:
 - Source: https://www.nayuki.io/page/qr-code-generator-library
 - The full MIT permission notice is preserved in the file header.
 
-## Templates and build scripts
+## Build scripts
 
 - `tools/build_app_windows.py` is a Python port of the build rules in
   `sdk/hb_app.mk` from NanoApps (MIT License), written for building a single
@@ -54,26 +78,30 @@ by, this repository:
 
 ## Artwork
 
-- **Home-screen icon** (`assets/icon.png`, `dist/BiliMusic.nanoapp/icon.bin`):
-  original artwork drawn from scratch by `tools/gen_icon.py` (a pink tile with
-  a beamed music note). It is not a Bilibili icon or logo.
-- **In-app like/favourite glyphs** (`biliaac/bili_icon_assets.h`): alpha masks
-  derived from Bilibili's official icon pack (thumbs-up and star icons), tinted
-  at draw time.
+- **Home-screen icon** (`assets/icon.png`, `assets/icon_source.png`,
+  `dist/BiliMusic.nanoapp/icon.bin`): artwork supplied by the project author,
+  depicting a pink tile with the "bilibili" wordmark and a music-note speech
+  bubble. The supplied 1254×1254 source (black background) was un-matted to
+  transparent and scaled to an 88×88 visible area at offset (12, 6) in the
+  112×112 NanoApps icon tile, matching the BT PAN icon's footprint. The
+  Bilibili wordmark/logo and related marks belong to Bilibili.
+- **In-app like / favourite / coin glyphs** (`biliaac/bili_icon_assets.h`):
+  alpha masks derived from Bilibili's official icon pack (thumbs-up, star and
+  coin icons), tinted at draw time.
 - **In-app level badges** (`biliaac/bili_level_assets.h`): official Bilibili
   level badge artwork (LV0..LV7) rasterised from the official SVG pack.
 
-The Bilibili-derived artwork is the property of Bilibili (哔哩哔哩) and is not
-covered by this project's MIT license. It is included only to render the
-official in-app icons in this unofficial, non-commercial client. This project
-is not affiliated with, endorsed by, or sponsored by Bilibili; if the rights
-holder objects, those files should be removed or replaced.
+The Bilibili icon, wordmark and level-badge artwork is the property of
+Bilibili (哔哩哔哩) and is not covered by this project's MIT license. It is
+included only for this unofficial, non-commercial client. This project is not
+affiliated with, endorsed by, or sponsored by Bilibili; if the rights holder
+objects, those files should be removed or replaced.
 
 ## Bilibili web endpoints
 
 The app talks to public Bilibili web endpoints (recommend/popular feeds,
-search, playurl, comments, QR login, favourites, likes, follow, etc.) using
-the user's own account credentials. Those services and their content belong to
-Bilibili and their respective authors. This project does not grant any rights
-to Bilibili content or services; users are responsible for complying with
-Bilibili's terms of service and applicable law.
+search, playurl, comments, coin, QR login, favourites, likes, follow, etc.)
+using the user's own account credentials. Those services and their content
+belong to Bilibili and their respective authors. This project does not grant
+any rights to Bilibili content or services; users are responsible for complying
+with Bilibili's terms of service and applicable law.

@@ -4,6 +4,7 @@
  * Theme tokens and the palette set are taken from Folio 7 (rn_themes.h), so
  * BiliMusic follows the same four curated themes x day/night looks:
  *   0 墨水极简 / 墨水暗夜, 1 暖纸金 / 暖纸夜, 2 iOS 6 / iOS 6夜, 3 午夜石板 / 午夜暗.
+ * With thanks to Folio 7 / Reader Next (wxhwxhwxh2002/nano7-reader).
  * No LVGL and no bundled bitmap fonts: all text goes through rn_text_* with
  * bold=false.  The only 565 helper needed here is the RGB565 -> XRGB expansion.
  */
@@ -455,30 +456,32 @@ static void gf_icon_back(uint32_t *fb, int cx, int cy, uint32_t rgb)
 
 static void gf_icon_play(uint32_t *fb, int cx, int cy, int s, uint32_t rgb)
 {
-    gf_triangle(fb, cx - (s * 3) / 10, cy - s, cx - (s * 3) / 10, cy + s,
-                cx + s, cy, rgb);
+    /* keep the triangle's bounding box exactly centred on the button */
+    int hw = (s * 7) / 10;
+    if (hw < 3) hw = 3;
+    gf_triangle(fb, cx - hw, cy - s, cx - hw, cy + s, cx + hw, cy, rgb);
 }
 
 static void gf_icon_pause(uint32_t *fb, int cx, int cy, int s, uint32_t rgb)
 {
-    int bw = s / 3; if (bw < 3) bw = 3;
-    int gap = s / 5;
+    int bw = s / 2; if (bw < 3) bw = 3;
+    int gap = s / 4; if (gap < 2) gap = 2;
     gf_rounded_fill(fb, cx - gap - bw, cy - s, bw, 2 * s, bw / 2, rgb);
     gf_rounded_fill(fb, cx + gap, cy - s, bw, 2 * s, bw / 2, rgb);
 }
 
 static void gf_icon_prev(uint32_t *fb, int cx, int cy, uint32_t rgb)
 {
-    gf_rounded_fill(fb, cx - 16, cy - 10, 4, 20, 2, rgb);
-    gf_triangle(fb, cx + 12, cy - 10, cx + 12, cy + 10, cx - 6, cy, rgb);
-    gf_triangle(fb, cx - 2, cy - 10, cx - 2, cy + 10, cx - 19, cy, rgb);
+    /* two clean solid triangles pointing left (rewind), like Apple Music */
+    gf_triangle(fb, cx - 2, cy - 10, cx - 2, cy + 10, cx - 12, cy, rgb);
+    gf_triangle(fb, cx + 12, cy - 10, cx + 12, cy + 10, cx + 2, cy, rgb);
 }
 
 static void gf_icon_next(uint32_t *fb, int cx, int cy, uint32_t rgb)
 {
-    gf_rounded_fill(fb, cx + 12, cy - 10, 4, 20, 2, rgb);
-    gf_triangle(fb, cx - 12, cy - 10, cx - 12, cy + 10, cx + 6, cy, rgb);
-    gf_triangle(fb, cx + 2, cy - 10, cx + 2, cy + 10, cx + 19, cy, rgb);
+    /* two clean solid triangles pointing right (fast-forward) */
+    gf_triangle(fb, cx - 12, cy - 10, cx - 12, cy + 10, cx - 2, cy, rgb);
+    gf_triangle(fb, cx + 2, cy - 10, cx + 2, cy + 10, cx + 12, cy, rgb);
 }
 
 static void gf_icon_person(uint32_t *fb, int cx, int cy, uint32_t rgb)
@@ -506,11 +509,11 @@ static void gf_icon_search(uint32_t *fb, int cx, int cy, uint32_t rgb, uint32_t 
 
 static void gf_icon_comment(uint32_t *fb, int cx, int cy, uint32_t rgb, uint32_t bg)
 {
-    gf_rounded_fill(fb, cx - 10, cy - 8, 20, 15, 5, rgb);
-    gf_triangle(fb, cx - 6, cy + 6, cx - 2, cy + 12, cx + 2, cy + 6, rgb);
-    gf_circle(fb, cx - 5, cy - 1, 1, bg);
-    gf_circle(fb, cx, cy - 1, 1, bg);
-    gf_circle(fb, cx + 5, cy - 1, 1, bg);
+    /* Solid speech bubble sized to match the 24x24 action icons.  The dots
+     * are gone so the bar never mixes a black body with light cut-outs. */
+    (void)bg;
+    gf_rounded_fill(fb, cx - 10, cy - 10, 20, 15, 5, rgb);
+    gf_triangle(fb, cx - 5, cy + 3, cx - 2, cy + 10, cx + 3, cy + 4, rgb);
 }
 
 /* Filled thumbs-up; colour (accent vs ink) conveys liked state. */

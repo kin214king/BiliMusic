@@ -9,6 +9,12 @@
  * regular weight, no LVGL, no bundled bitmap fonts).  Theme tokens and the
  * curated palettes follow Folio 7.
  *
+ * Acknowledgements: with sincere thanks to Folio 7 / Reader Next
+ * (wxhwxhwxh2002/nano7-reader) for the RAW_SURFACE drawing architecture,
+ * native text rendering approach and theme system, and to NanoNCM
+ * (NGF-ME/NanoNCM) for the NetEase Cloud Music client's design, UI and
+ * interaction patterns that inspired much of this project.
+ *
  * Playback is genuinely streamed: the first 96 KB byte-range (init + first
  * fragments) is enough to start decoding and feeding the audio queue while the
  * next ranges are still downloading.  The decoder is advanced in small
@@ -257,6 +263,18 @@ typedef struct {
     int like_req;
     int like_pending;        /* desired state while a like request is in flight */
     int like_t0;
+    /* coin (投币): state check + one 15 s grace window before committing */
+    int coin_multiply;       /* 0..2 coins already given (archive/coins) */
+    int coin_known;          /* state query completed successfully */
+    int coin_state_req;      /* GET archive/coins in flight */
+    uint32_t coin_state_t0;
+    int coin_req;            /* POST coin/add in flight */
+    uint32_t coin_req_t0;
+    int coin_pending;        /* armed; POST is sent only after the grace window */
+    uint32_t coin_deadline;
+    uint32_t coin_last_tick; /* frame heartbeat: a gap cancels the pending coin */
+    char coin_bvid[16];
+    char coin_aid[24];
     char toast[48];
     uint32_t toast_until;
 } player_t;
@@ -2497,6 +2515,14 @@ static void logout(void)
 {
     login_cancel();
     fav_cancel_reqs();
+    if (s_net) {
+        if (s_player.coin_state_req > 0) { s_net->req_free(s_player.coin_state_req); s_player.coin_state_req = 0; }
+        if (s_player.coin_req > 0) { s_net->req_free(s_player.coin_req); s_player.coin_req = 0; }
+    }
+    s_player.coin_pending = 0;
+    s_player.coin_deadline = 0;
+    s_player.coin_multiply = 0;
+    s_player.coin_known = 0;
     s_logged_in = 0;
     s_cookie[0] = 0; s_uname[0] = 0; s_uid[0] = 0;
     auth_clear_files();
@@ -2743,6 +2769,8 @@ static void player_stop(void)
         if (s_player.cid_req > 0) { s_net->req_free(s_player.cid_req); s_player.cid_req = 0; }
         if (s_player.audio_req > 0) { s_net->req_free(s_player.audio_req); s_player.audio_req = 0; }
         if (s_player.like_req > 0) { s_net->req_free(s_player.like_req); s_player.like_req = 0; }
+        if (s_player.coin_state_req > 0) { s_net->req_free(s_player.coin_state_req); s_player.coin_state_req = 0; }
+        if (s_player.coin_req > 0) { s_net->req_free(s_player.coin_req); s_player.coin_req = 0; }
         if (s_up_req > 0) { s_net->req_free(s_up_req); s_up_req = 0; }
     }
     s_up_req = 0;
@@ -2750,6 +2778,13 @@ static void player_stop(void)
     s_player.cid_req = 0;
     s_player.audio_req = 0;
     s_player.like_req = 0;
+    if (s_player.coin_pending) {
+        diag_begin("COIN_CANCEL"); diag_ks("reason", "stop"); diag_ks("bvid", s_player.coin_bvid); diag_end();
+    }
+    s_player.coin_state_req = 0;
+    s_player.coin_req = 0;
+    s_player.coin_pending = 0;
+    s_player.coin_deadline = 0;
     if (s_player.ao_opened) {
         const audio_out_t *ao = ao_sfx();
         if (ao) { ao->flush(); ao->pause(false); }
@@ -2844,6 +2879,17 @@ static void player_init_playback_state(void)
     pl->like_known = 0;
     pl->like_req = 0;
     pl->like_pending = -1;
+    pl->coin_multiply = 0;
+    pl->coin_known = 0;
+    pl->coin_state_req = 0;
+    pl->coin_state_t0 = 0;
+    pl->coin_req = 0;
+    pl->coin_req_t0 = 0;
+    pl->coin_pending = 0;
+    pl->coin_deadline = 0;
+    pl->coin_last_tick = 0;
+    pl->coin_bvid[0] = 0;
+    pl->coin_aid[0] = 0;
     pl->toast[0] = 0;
     pl->toast_until = 0;
     pl->audio_req_start = 0;
@@ -2969,6 +3015,222 @@ static void player_toggle_like(void)
         pl->like_req = 0; pl->like_pending = -1;
         player_toast("点赞请求失败，请稍后重试");
     }
+}
+
+/* ---------- coin (投币) ----------
+ * Tapping 投币 only ARMS it.  The real POST /x/web-interface/coin/add is sent
+ * after 15 s.  The arming is cancelled immediately if the user taps 投币 again,
+ * the network drops, login/video/player state changes, or the app stops being
+ * serviced (frame heartbeat gap: Home/sleep/freeze).  No coin is spent until
+ * the delayed POST is actually sent. */
+#define COIN_DELAY_MS 15000u
+#define COIN_STALL_MS 1200u
+
+static void coin_cancel_pending(const char *reason)
+{
+    player_t *pl = &s_player;
+    if (!pl->coin_pending) return;
+    pl->coin_pending = 0;
+    pl->coin_deadline = 0;
+    diag_begin("COIN_CANCEL"); diag_ks("reason", reason); diag_ks("bvid", pl->coin_bvid); diag_end();
+    s_force_redraw = 1;
+}
+
+static void coin_start_check(void)
+{
+    player_t *pl = &s_player;
+    if (pl->coin_state_req > 0 && s_net) { s_net->req_free(pl->coin_state_req); pl->coin_state_req = 0; }
+    pl->coin_multiply = 0;
+    pl->coin_known = 0;
+    if (!s_net || !s_logged_in || !pl->item.bvid[0]) return;
+    char url[200];
+    url[0] = 0;
+    gf_append(url, sizeof url, "https://api.bilibili.com/x/web-interface/archive/coins?bvid=");
+    gf_append(url, sizeof url, pl->item.bvid);
+    nn_http_opts_t o;
+    memset(&o, 0, sizeof o);
+    o.timeout_ms = 12000;
+    o.max_body = 8u * 1024u;
+    pl->coin_state_t0 = hb_time_uptime_ms();
+    pl->coin_state_req = s_net->req_http("GET", url, req_headers(), NULL, 0, &o);
+    if (pl->coin_state_req <= 0) pl->coin_state_req = 0;
+}
+
+static void coin_send(uint32_t now)
+{
+    player_t *pl = &s_player;
+    if (!s_net || !s_logged_in || !s_csrf[0] || !s_online) {
+        player_toast("网络或登录状态异常，已取消投币");
+        diag_begin("COIN_CANCEL"); diag_ks("reason", "send_state"); diag_ks("bvid", pl->coin_bvid); diag_end();
+        return;
+    }
+    if (!pl->coin_aid[0] && !pl->coin_bvid[0]) return;
+    char body[280];
+    body[0] = 0;
+    if (pl->coin_aid[0]) {
+        gf_append(body, sizeof body, "aid=");
+        gf_append(body, sizeof body, pl->coin_aid);
+    } else {
+        gf_append(body, sizeof body, "bvid=");
+        gf_append(body, sizeof body, pl->coin_bvid);
+    }
+    gf_append(body, sizeof body, "&multiply=1&select_like=0&csrf=");
+    gf_append(body, sizeof body, s_csrf);
+
+    char ref[96];
+    ref[0] = 0;
+    gf_append(ref, sizeof ref, "https://www.bilibili.com/video/");
+    gf_append(ref, sizeof ref, pl->coin_bvid);
+    gf_append(ref, sizeof ref, "/");
+    const char *extra = "Content-Type: application/x-www-form-urlencoded\r\nOrigin: https://www.bilibili.com\r\n";
+    char *hdr = (char *)build_headers_ref(s_hdr_tmp, sizeof s_hdr_tmp, extra, ref);
+    nn_http_opts_t o;
+    memset(&o, 0, sizeof o);
+    o.timeout_ms = 20000;
+    o.max_body = 16u * 1024u;
+    pl->coin_req_t0 = now;
+    pl->coin_req = s_net->req_http("POST", "https://api.bilibili.com/x/web-interface/coin/add",
+                                   hdr, body, (uint32_t)gf_str_len(body), &o);
+    if (pl->coin_req <= 0) {
+        pl->coin_req = 0;
+        player_toast("投币请求失败，请稍后重试");
+        diag_begin("COIN_SEND_FAIL"); diag_end();
+    } else {
+        player_toast("正在投币…");
+        diag_begin("COIN_SEND"); diag_ks("bvid", pl->coin_bvid); diag_kv("multiply", 1); diag_end();
+    }
+    s_force_redraw = 1;
+}
+
+static void player_toggle_coin(uint32_t now)
+{
+    player_t *pl = &s_player;
+    if (!pl->active || (!pl->item.bvid[0] && !pl->item.aid[0])) return;
+    if (pl->coin_pending) {
+        coin_cancel_pending("tap");
+        player_toast("已取消投币");
+        return;
+    }
+    if (pl->coin_req > 0) { player_toast("正在投币，请稍候"); return; }
+    if (!s_logged_in) { player_toast("请先登录后投币"); return; }
+    if (!s_net || !s_online) { player_toast("网络未连接，无法投币"); return; }
+    if (pl->coin_known && pl->coin_multiply > 0) { player_toast("已投过币"); return; }
+    if (!pl->coin_known && pl->coin_state_req <= 0) coin_start_check();
+    gf_copy(pl->coin_bvid, sizeof pl->coin_bvid, pl->item.bvid);
+    gf_copy(pl->coin_aid, sizeof pl->coin_aid, pl->item.aid);
+    pl->coin_deadline = now + COIN_DELAY_MS;
+    pl->coin_pending = 1;
+    pl->coin_last_tick = now;
+    pl->toast[0] = 0;
+    diag_begin("COIN_ARM"); diag_ks("bvid", pl->coin_bvid); diag_kv("delay_ms", COIN_DELAY_MS); diag_end();
+    s_force_redraw = 1;
+}
+
+static void coin_poll(uint32_t now)
+{
+    player_t *pl = &s_player;
+    if (!s_net) return;
+
+    if (pl->coin_state_req > 0) {
+        const char *body = NULL; uint32_t len = 0; int status = 0;
+        nn_req_state_t st = s_net->req_poll(pl->coin_state_req, &body, &len, &status);
+        if (st == NN_REQ_PENDING) {
+            if ((int32_t)(now - pl->coin_state_t0) > 15000) {
+                s_net->req_free(pl->coin_state_req); pl->coin_state_req = 0;
+                diag_begin("COIN_STATE_FAIL"); diag_ks("reason", "timeout"); diag_end();
+            }
+        } else {
+            int id = pl->coin_state_req; pl->coin_state_req = 0;
+            int okhttp = (st == NN_REQ_DONE && status == 200 && body);
+            long code = okhttp ? jr_num(body, body + len, "code") : -1;
+            if (okhttp && code == 0) {
+                long m = jr_num(body, body + len, "multiply");
+                if (m < 0) m = 0;
+                if (m > 2) m = 2;
+                pl->coin_multiply = (int)m;
+                pl->coin_known = 1;
+                diag_begin("COIN_STATE"); diag_kv("multiply", (uint32_t)m); diag_end();
+            } else {
+                diag_begin("COIN_STATE_FAIL"); diag_kv("status", (uint32_t)status); diag_kv("code", (uint32_t)code); diag_end();
+            }
+            s_net->req_free(id);
+            s_force_redraw = 1;
+        }
+    }
+
+    if (pl->coin_req > 0) {
+        const char *body = NULL; uint32_t len = 0; int status = 0;
+        nn_req_state_t st = s_net->req_poll(pl->coin_req, &body, &len, &status);
+        if (st == NN_REQ_PENDING) {
+            if ((int32_t)(now - pl->coin_req_t0) > 20000) {
+                s_net->req_free(pl->coin_req); pl->coin_req = 0;
+                player_toast("投币结果未知，请稍后确认");
+                diag_begin("COIN_FAIL"); diag_ks("reason", "timeout"); diag_end();
+                coin_start_check();
+            }
+        } else {
+            int id = pl->coin_req; pl->coin_req = 0;
+            int okhttp = (st == NN_REQ_DONE && status == 200 && body);
+            long code = okhttp ? jr_num(body, body + len, "code") : -1;
+            if (okhttp && code == 0) {
+                pl->coin_multiply = 1;
+                pl->coin_known = 1;
+                player_toast("已投币");
+                diag_begin("COIN_OK"); diag_ks("bvid", pl->coin_bvid); diag_end();
+            } else {
+                const char *msg = "投币失败，请稍后重试";
+                if (code == -101) msg = "登录已过期，请重新登录";
+                else if (code == -102) msg = "账号状态异常，无法投币";
+                else if (code == -104) msg = "硬币不足，无法投币";
+                else if (code == -111) msg = "登录校验失败，请重新登录";
+                else if (code == -400) msg = "投币请求错误，请稍后重试";
+                else if (code == 10003) msg = "视频不存在，无法投币";
+                else if (code == 34002) msg = "不能给自己投币";
+                else if (code == 34003) msg = "投币数量异常";
+                else if (code == 34004) msg = "投币间隔太短，请稍后重试";
+                else if (code == 34005) { msg = "超过投币上限"; pl->coin_multiply = 2; pl->coin_known = 1; }
+                player_toast(msg);
+                diag_begin("COIN_FAIL"); diag_kv("status", (uint32_t)status); diag_kv("code", (uint32_t)code); diag_end();
+                if (code != -101 && code != -102 && code != -111 && code != 34005) coin_start_check();
+            }
+            s_net->req_free(id);
+            s_force_redraw = 1;
+        }
+    }
+
+    if (pl->coin_pending) {
+        if (pl->coin_last_tick && (int32_t)(now - pl->coin_last_tick) > (int32_t)COIN_STALL_MS) {
+            coin_cancel_pending("gap");
+            if (s_view == V_PLAYER) player_toast("设备状态异常，已取消投币");
+        } else if (!s_net || !s_online) {
+            coin_cancel_pending("offline");
+            if (s_view == V_PLAYER) player_toast("网络断开，已取消投币");
+        } else if (!s_logged_in || !s_csrf[0]) {
+            coin_cancel_pending("login");
+            if (s_view == V_PLAYER) player_toast("登录状态异常，已取消投币");
+        } else if (s_view != V_PLAYER) {
+            coin_cancel_pending("view");
+        } else if (!pl->active || strcmp(pl->item.bvid, pl->coin_bvid) != 0 ||
+                   (pl->coin_aid[0] && strcmp(pl->item.aid, pl->coin_aid) != 0)) {
+            coin_cancel_pending("video");
+        } else if (pl->coin_known && pl->coin_multiply > 0) {
+            coin_cancel_pending("already");
+            player_toast("已投过币");
+        } else if (pl->state == PS_ERROR) {
+            coin_cancel_pending("player_error");
+            player_toast("播放异常，已取消投币");
+        } else if ((int32_t)(now - pl->coin_deadline) >= 0) {
+            if (!pl->coin_known) {
+                coin_cancel_pending("unknown_state");
+                player_toast("无法确认投币状态，已取消投币");
+            } else {
+                pl->coin_pending = 0;
+                pl->coin_deadline = 0;
+                coin_send(now);
+            }
+        }
+    }
+    pl->coin_last_tick = now;
 }
 
 /* ---------- comments ---------- */
@@ -4321,6 +4583,7 @@ static void play_item(const bitem_t *it, int feed, int index, int keep_log)
     diag_kv("feed", (uint32_t)feed); diag_kv("idx", (uint32_t)index); diag_end();
     if (!s_net) { player_fail("NanoNET 不可用", -1); return; }
     like_start_check();
+    coin_start_check();
     if (s_player.item.cid[0]) {
         player_start_playurl(hb_time_uptime_ms());
     } else {
@@ -5273,7 +5536,7 @@ static void draw_feed_list(uint32_t *fb, const bili_palette_t *p, feed_t *f, uin
             return;
         }
         gf_text_mid(fb, 20, gy + 84, 200, 26, s_logged_in ? "还没有收藏的视频" : "登录后同步收藏", RN_FONT_LG, p->ink);
-        gf_text_mid(fb, 20, gy + 114, 200, 22, s_logged_in ? "在播放页点 ☆ 收藏到「iPod」" : "收藏夹与 B 站「iPod」自动同步", RN_FONT_SM, p->muted);
+        gf_text_mid(fb, 20, gy + 114, 200, 22, s_logged_in ? "在播放页点 ★ 收藏到「iPod」" : "收藏夹与 B 站「iPod」自动同步", RN_FONT_SM, p->muted);
         gf_text_mid(fb, 20, gy + 138, 200, 20, s_logged_in ? "与 B 站「iPod」收藏夹自动同步" : "在播放页右上角点 ★ 即可收藏", RN_FONT_XS, p->muted);
         if (s_fav_err[0])
             gf_text_mid(fb, 14, gy + 164, 212, 20, s_fav_err, RN_FONT_XS, p->accent);
@@ -5415,6 +5678,119 @@ static void draw_channel(uint32_t *fb, uint32_t now)
     draw_mini_player(fb, p, now);
 }
 
+/* ======================================================================== */
+/* player title marquee                                                     */
+/* ======================================================================== */
+#define PLAYER_TITLE_X       18
+#define PLAYER_TITLE_Y       268
+#define PLAYER_TITLE_W       134
+#define PLAYER_TITLE_FONT    RN_FONT_XL
+#define MQ_SPEED_PX_S        18
+#define MQ_PAUSE_MS          1200
+#define MQ_MAX_BYTES         144
+#define MQ_MAX_CP            140
+
+static char s_mq_title[MQ_MAX_BYTES];
+static uint8_t s_mq_off[MQ_MAX_CP + 1];
+static int s_mq_pre[MQ_MAX_CP + 1];
+static int s_mq_n;
+static int s_mq_fullw;
+static int s_mq_vieww;
+static uint32_t s_mq_t0;
+static int s_player_title_scrolling;
+
+/* Re-fill a rectangle with the player's vertical gradient (tint -> bg over
+ * y=0..299), exactly as gf_vgrad() painted it.  The background is uniform
+ * across x, so repainting the strips outside the title viewport clips the
+ * scrolling text without needing an off-screen buffer. */
+static void player_bg_fill(uint32_t *fb, int x, int y, int w, int h, uint32_t tint, uint32_t bg)
+{
+    if (w <= 0 || h <= 0) return;
+    for (int i = 0; i < h; i++)
+        gf_rect(fb, x, y + i, w, 1, gf_lerp(tint, bg, y + i, 299));
+}
+
+/* Draw the player title.  When it is wider than the viewport it scrolls
+ * horizontally (ping-pong) instead of being ellipsized, leaving the action
+ * icons their own space.  Per-code-point widths are cached per title. */
+static void draw_player_title(uint32_t *fb, const bili_palette_t *p,
+                              const char *title, uint32_t tint, uint32_t now)
+{
+    const int x = PLAYER_TITLE_X, y = PLAYER_TITLE_Y, vw = PLAYER_TITLE_W;
+    if (!title || !title[0]) title = "";
+
+    if (strcmp(title, s_mq_title) != 0 || s_mq_vieww != vw) {
+        gf_copy(s_mq_title, sizeof s_mq_title, title);
+        s_mq_vieww = vw;
+        s_mq_t0 = now;
+        int fw = 0;
+        rn_text_measure(title, PLAYER_TITLE_FONT, false, &fw, 0);
+        s_mq_fullw = fw;
+        int len = gf_str_len(s_mq_title);
+        int n = 0, off = 0, prefix = 0;
+        while (off < len && n < MQ_MAX_CP) {
+            s_mq_off[n] = (uint8_t)off;
+            s_mq_pre[n] = prefix;
+            unsigned char c = (unsigned char)s_mq_title[off];
+            int step = (c < 0x80u) ? 1 : ((c & 0xE0u) == 0xC0u ? 2 :
+                       ((c & 0xF0u) == 0xE0u ? 3 : 4));
+            if (step > len - off) step = len - off;
+            if (step < 1) step = 1;
+            char ch[8];
+            for (int k = 0; k < step; k++) ch[k] = s_mq_title[off + k];
+            ch[step] = 0;
+            int cw = 0;
+            rn_text_measure(ch, PLAYER_TITLE_FONT, false, &cw, 0);
+            prefix += cw;
+            off += step;
+            n++;
+        }
+        s_mq_off[n] = (uint8_t)off;
+        s_mq_pre[n] = prefix;
+        s_mq_n = n;
+        if (s_mq_fullw <= 0) s_mq_fullw = prefix;
+    }
+
+    if (s_mq_fullw <= vw) {
+        s_player_title_scrolling = 0;
+        rn_text_paint(fb, RN_SCREEN_W, RN_SCREEN_H, x, y, vw, 0, title,
+                      PLAYER_TITLE_FONT, false, p->ink, false);
+        return;
+    }
+
+    s_player_title_scrolling = 1;
+    int maxoff = s_mq_fullw - vw;
+    int travel = (maxoff * 1000) / MQ_SPEED_PX_S;
+    if (travel < 600) travel = 600;
+    uint32_t cycle = 2u * ((uint32_t)MQ_PAUSE_MS + (uint32_t)travel);
+    uint32_t t = (uint32_t)(now - s_mq_t0) % cycle;
+    int off;
+    if (t < (uint32_t)MQ_PAUSE_MS) {
+        off = 0;
+    } else if (t < (uint32_t)(MQ_PAUSE_MS + travel)) {
+        off = (int)((uint64_t)(t - MQ_PAUSE_MS) * (uint32_t)maxoff / (uint32_t)travel);
+    } else if (t < (uint32_t)(2 * MQ_PAUSE_MS + travel)) {
+        off = maxoff;
+    } else {
+        uint32_t back = t - (uint32_t)(2 * MQ_PAUSE_MS + travel);
+        off = maxoff - (int)((uint64_t)back * (uint32_t)maxoff / (uint32_t)travel);
+    }
+    if (off < 0) off = 0;
+    if (off > maxoff) off = maxoff;
+
+    int i = 0;
+    while (i + 1 < s_mq_n && s_mq_pre[i + 1] <= off) i++;
+    int shift = off - s_mq_pre[i];
+    if (shift < 0) shift = 0;
+    rn_text_paint(fb, RN_SCREEN_W, RN_SCREEN_H, x - shift, y, RN_TXT_SCRATCH_W, 0,
+                  s_mq_title + s_mq_off[i], PLAYER_TITLE_FONT, false, p->ink, false);
+
+    /* Clip the marquee at both sides of the title viewport.  Rows 262..294
+     * are pure gradient here; the action icons are drawn afterwards. */
+    player_bg_fill(fb, 0, 262, x, 33, tint, p->bg);
+    player_bg_fill(fb, x + vw, 262, RN_SCREEN_W - (x + vw), 33, tint, p->bg);
+}
+
 static void draw_player(uint32_t *fb, uint32_t now)
 {
     const bili_palette_t *p = pal();
@@ -5428,8 +5804,7 @@ static void draw_player(uint32_t *fb, uint32_t now)
     /* top bar */
     gf_icon_back(fb, 24, 24, p->ink);
     gf_text_mid(fb, 54, 12, 106, 24, "正在播放", RN_FONT_SM, p->ink);
-    gf_icon_comment(fb, 182, 24, p->ink, tint);
-    bili_icon_like(fb, 214, 24, p->ink, p->accent, pl->liked);   /* Bilibili thumb: outline / filled */
+    gf_icon_comment(fb, 220, 24, p->ink, tint);   /* comment: alone in the top-right */
 
     /* artwork */
     int cx0 = (RN_SCREEN_W - PLAYER_COVER) / 2;
@@ -5444,20 +5819,23 @@ static void draw_player(uint32_t *fb, uint32_t now)
 
     /* title + UP */
     const char *t = pl->item.title[0] ? pl->item.title : "BiliMusic";
-    gf_text(fb, 18, 268, 166, t, RN_FONT_XL, p->ink, true);
+    draw_player_title(fb, p, t, tint, now);
     {
         const char *own = pl->item.owner[0] ? pl->item.owner : "B 站 UP 主";
         char onm[60];
         rn_utf8_fit_ellipsis(own, RN_FONT_MD, false, 150, onm);
         int ow = 0;
         rn_text_measure(onm, RN_FONT_MD, false, &ow, 0);
-        gf_text(fb, 18, 295, 160, onm, RN_FONT_MD, p->muted, true);
+        gf_text(fb, 18, 295, 150, onm, RN_FONT_MD, p->muted, true);
         if (s_up_level >= 0 && pl->item.owner_mid[0] && !strcmp(s_up_mid, pl->item.owner_mid) && 18 + ow + 5 + 28 <= 234)
             bili_level_badge(fb, 18 + ow + 5, 296, s_up_level, 1);
     }
-    /* favourite star (tap target extends well beyond the glyph) */
+    /* action row: like, coin, favourite side by side on the old star row */
     int fav = fav_find(pl->item.bvid) >= 0;
-    bili_icon_star(fb, 214, 281, p->ink, p->accent, fav);   /* Bilibili rounded star: outline / filled */
+    bili_icon_like(fb, 167, 281, p->ink, p->accent, pl->liked);
+    /* coin: the 15 s arming also shows in accent; committed state stays accent */
+    bili_icon_coin(fb, 194, 281, p->ink, p->accent, pl->coin_multiply > 0 || pl->coin_pending);
+    bili_icon_star(fb, 221, 281, p->ink, p->accent, fav);
 
     /* progress (dragging shows the pending seek target) */
     uint32_t el = s_seek_dragging ? s_seek_preview_ms : player_elapsed_ms();
@@ -5507,7 +5885,7 @@ static void draw_player(uint32_t *fb, uint32_t now)
     } else if (pl->state == PS_PLAYING) {
         gf_icon_pause(fb, 120, ccy, 10, p->accent_ink);
     } else {
-        gf_icon_play(fb, 121, ccy, 10, p->accent_ink);
+        gf_icon_play(fb, 120, ccy, 10, p->accent_ink);
     }
 
     /* bottom status */
@@ -5524,6 +5902,16 @@ static void draw_player(uint32_t *fb, uint32_t now)
         gf_fmt_time(tb, sizeof tb, el / 1000u);
         gf_append(sb, sizeof sb, tb);
         gf_text_mid(fb, 16, 412, RN_SCREEN_W - 32, 17, sb, RN_FONT_XS, p->accent);
+    } else if (pl->coin_pending) {
+        char cb[64]; cb[0] = 0;
+        uint32_t rem_ms = pl->coin_deadline - now;
+        if ((int32_t)rem_ms < 0) rem_ms = 0;
+        uint32_t remain = (rem_ms + 999u) / 1000u;
+        if (remain > COIN_DELAY_MS / 1000u) remain = COIN_DELAY_MS / 1000u;
+        gf_append(cb, sizeof cb, "投币将在 ");
+        gf_append_u32(cb, sizeof cb, remain);
+        gf_append(cb, sizeof cb, " 秒后提交 · 再点取消");
+        gf_text_mid(fb, 16, 412, RN_SCREEN_W - 32, 17, cb, RN_FONT_XS, p->accent);
     } else if (pl->toast[0] && (int32_t)(pl->toast_until - now) > 0)
         gf_text_mid(fb, 16, 412, RN_SCREEN_W - 32, 17, pl->toast, RN_FONT_XS, p->accent);
     else
@@ -6531,13 +6919,16 @@ static void handle_tap(int x, int y, uint32_t now)
         }
         case V_PLAYER: {
             if (y < 48 && x < 56) { s_view = s_return_view; s_force_redraw = 1; return; }
-            if (y < 46 && x >= 166 && x <= 198) { comments_start(); return; }
-            if (y < 46 && x >= 200 && x <= 236) { player_toggle_like(); return; }
-            if (y >= 288 && y <= 313 && x >= 14 && x <= 190) {
+            if (y < 46 && x >= 204 && x <= 236) { comments_start(); return; }
+            if (y >= 262 && y <= 292) {
+                if (x >= 150 && x <= 180) { player_toggle_like(); return; }
+                if (x > 180 && x <= 208) { player_toggle_coin(now); return; }
+                if (x > 208 && x <= 236) { fav_toggle_current(); return; }
+            }
+            if (y >= 294 && y <= 313 && x >= 14 && x <= 190) {
                 if (s_player.item.owner_mid[0]) open_user(s_player.item.owner_mid, 0, V_PLAYER);
                 return;
             }
-            if (x >= 198 && x <= 236 && y >= 264 && y <= 304) { fav_toggle_current(); return; }
             if (y >= 348 && y <= 426) {
                 if (x >= 24 && x <= 86) { player_next_prev(-1); return; }
                 if (x >= 88 && x <= 152) { player_toggle(); return; }
@@ -8027,6 +8418,7 @@ void hb_raw_frame(const hb_spoint_t *touch)
         wbi_time_poll(now);
         fav_poll(now);
         like_poll(now);
+        coin_poll(now);
         comments_poll(now);
         comment_post_poll(now);
         avatars_poll(now);
@@ -8058,7 +8450,8 @@ void hb_raw_frame(const hb_spoint_t *touch)
     if (s_view == V_LOGIN && s_logged_in) animating = 1;
     if (s_prof_msg[0] && (int32_t)(s_prof_msg_until - now) > 0) animating = 1;
     if (s_comment_notice[0] && (int32_t)(s_comment_notice_until - now) > 0) animating = 1;
-    if (animating && now - s_last_paint_ms >= 160u) s_force_redraw = 1;
+    uint32_t redraw_gap = (s_view == V_PLAYER && s_player_title_scrolling) ? 80u : 160u;
+    if (animating && now - s_last_paint_ms >= redraw_gap) s_force_redraw = 1;
     if (s_force_redraw) {
         draw_current(rn_fb(), now);
         s_force_redraw = 0;
