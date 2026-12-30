@@ -109,3 +109,4 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。
 - RealNetworks / Helix Community —— 定点 HE-AAC 解码器。
 - [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) —— 二维码生成库。
+- **DeepSeek（DeepSeek AI 编码助手 / DeepSeek Harness）** —— 本项目的代码编写、界面与图标调整、功能调试和文档整理，由作者 kin214king 与 DeepSeek 的 AI 编码助手协作完成；感谢 DeepSeek 模型与工具在本项目中提供的帮助。

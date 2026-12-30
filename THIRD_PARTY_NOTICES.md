@@ -31,6 +31,10 @@ We are very grateful to these projects and their authors:
   other endpoints.
 - **RealNetworks / Helix Community** — the fixed-point HE-AAC decoder.
 - **Project Nayuki** — the QR Code generator library.
+- **DeepSeek (DeepSeek AI coding assistant / DeepSeek Harness)** — the code,
+  UI/icon refinements, debugging and documentation of this project were
+  developed by kin214king in collaboration with DeepSeek's AI coding agent.
+  Our thanks to DeepSeek for its assistance.
 
 ## NanoApps SDK (runtime/build dependency, not vendored)
 
