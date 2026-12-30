@@ -220,6 +220,8 @@ typedef struct {
     int audio_req;
     uint32_t audio_req_start;
     uint32_t audio_req_t0;
+    int audio_fails;             /* consecutive transient range failures */
+    uint32_t audio_retry_at;
     uint32_t bytes_req;          /* next byte range / total requested */
     uint32_t bytes_loaded;       /* bytes appended to the stream buffer */
     int eof;
@@ -1467,7 +1469,7 @@ static void fav_start_list(uint32_t now)
     gf_append(url, sizeof url, "&pn=1&ps=20&platform=web&order=mtime");
     nn_http_opts_t o;
     memset(&o, 0, sizeof o);
-    o.timeout_ms = 20000;
+    o.timeout_ms = 30000;
     o.max_body = 256u * 1024u;
     s_fav_list_t0 = now;
     s_fav_list_req = s_net->req_http("GET", url, req_headers(), NULL, 0, &o);
@@ -2650,25 +2652,25 @@ static void open_search(void)
 /* 0 = none, letters/space, 0x08 backspace, 0x01 clear, 0x02 submit */
 static int search_key_hit(int x, int y)
 {
-    static const char *rows[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
-    if (y < 288 || y >= 432) return 0;
-    int row = (y - 288) / 36;
-    if (row < 0 || row > 3) return 0;
-    int ky = 288 + row * 36;
-    if (y >= ky + 35) return 0;
-    if (row < 3) {
-        int len = (int)strlen(rows[row]);
-        int x0 = 4 + row * 11;
-        for (int c = 0; c < len; c++) {
-            int kx = x0 + c * 23;
-            if (x >= kx && x < kx + 22) return (unsigned char)rows[row][c];
-        }
-        if (row == 2 && x >= 190 && x < 232) return 0x08;
-    } else {
-        if (x >= 4 && x < 122) return ' ';
-        if (x >= 124 && x < 178) return 0x01;
-        if (x >= 180 && x < 236) return 0x02;
+    /* Same 4-row layout as the comment keyboard: digits, qwerty, asdf, zxcv. */
+    static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
+    if (y >= 398 && y < 432) {
+        if (x >= 4 && x < 84) return ' ';
+        if (x >= 86 && x < 138) return 0x01;
+        if (x >= 140 && x < 234) return 0x02;
+        return 0;
     }
+    if (y < 260) return 0;
+    int row = (y - 260) / 34;
+    if (row < 0 || row > 3) return 0;
+    int ky = 260 + row * 34;
+    if (y >= ky + 30) return 0;
+    int len = (int)strlen(rows[row]);
+    for (int c = 0; c < len; c++) {
+        int kx = 4 + c * 23;
+        if (x >= kx && x < kx + 22) return (unsigned char)rows[row][c];
+    }
+    if (row == 3 && x >= 166 && x < 232) return 0x08;
     return 0;
 }
 
@@ -2893,6 +2895,8 @@ static void player_init_playback_state(void)
     pl->toast[0] = 0;
     pl->toast_until = 0;
     pl->audio_req_start = 0;
+    pl->audio_fails = 0;
+    pl->audio_retry_at = 0;
     pl->bytes_req = 0;
     pl->bytes_loaded = 0;
     pl->eof = 0;
@@ -3476,7 +3480,7 @@ static void comments_poll(uint32_t now)
     const char *body = NULL; uint32_t len = 0; int status = 0;
     nn_req_state_t st = s_net->req_poll(s_comment_req, &body, &len, &status);
     if (st == NN_REQ_PENDING) {
-        if ((int32_t)(now - s_comment_t0) > 22000) {
+        if ((int32_t)(now - s_comment_t0) > 32000) {
             s_net->req_free(s_comment_req); s_comment_req = 0;
             s_comment_loading = 0; s_comment_loaded = 1;
             gf_copy(s_comment_err, sizeof s_comment_err, "评论加载超时，轻触重试");
@@ -3843,11 +3847,11 @@ static void comment_edit_submit(uint32_t now)
     gf_append(ref, sizeof ref, "https://www.bilibili.com/video/");
     gf_append(ref, sizeof ref, s_player.item.bvid);
     gf_append(ref, sizeof ref, "/");
-    const char *extra = "Content-Type: application/x-www-form-urlencoded; charset=utf-8\\r\\nOrigin: https://www.bilibili.com\\r\\n";
+    const char *extra = "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\nOrigin: https://www.bilibili.com\r\n";
     char *hdr = (char *)build_headers_ref(s_hdr_tmp, sizeof s_hdr_tmp, extra, ref);
     nn_http_opts_t o;
     memset(&o, 0, sizeof o);
-    o.timeout_ms = 20000;
+    o.timeout_ms = 30000;
     o.max_body = 16u * 1024u;
     s_cedit_err[0] = 0;
     s_cedit_sending = 1;
@@ -3871,7 +3875,7 @@ static void comment_post_poll(uint32_t now)
     const char *body = NULL; uint32_t len = 0; int status = 0;
     nn_req_state_t st = s_net->req_poll(s_cedit_req, &body, &len, &status);
     if (st == NN_REQ_PENDING) {
-        if ((int32_t)(now - s_cedit_t0) > 20000u) {
+        if ((int32_t)(now - s_cedit_t0) > 30000u) {
             s_net->req_free(s_cedit_req); s_cedit_req = 0; s_cedit_sending = 0;
             cedit_error("发送超时，请先确认评论是否已出现，避免重复发送");
             diag1("COMMENT_SEND", "timeout", 1);
@@ -4213,7 +4217,7 @@ static void profile_upl_poll(uint32_t now)
         const char *body = NULL; uint32_t len = 0; int status = 0;
         nn_req_state_t st = s_net->req_poll(s_prof_upl_req, &body, &len, &status);
         if (st == NN_REQ_PENDING) {
-            if ((int32_t)(now - s_prof_upl_t0) > 15000) {
+            if ((int32_t)(now - s_prof_upl_t0) > 25000) {
                 s_net->req_free(s_prof_upl_req); s_prof_upl_req = 0;
                 s_upl_state = 3;
                 s_force_redraw = 1;
@@ -4286,7 +4290,7 @@ static void profile_upl_poll(uint32_t now)
         gf_append(url, sizeof url, s_prof_mid);
         gf_append(url, sizeof url, "&pn=1&ps=12&tid=0&keyword=&order=pubdate&jsonp=jsonp");
         nn_http_opts_t o; memset(&o, 0, sizeof o);
-        o.timeout_ms = 15000; o.max_body = 160u * 1024u;
+        o.timeout_ms = 25000; o.max_body = 160u * 1024u;
         s_upl_state = 1;
         s_prof_upl_t0 = now;
         s_prof_upl_req = s_net->req_http("GET", url, req_headers(), NULL, 0, &o);
@@ -4987,6 +4991,7 @@ static void player_request_audio(uint32_t now)
 {
     player_t *pl = &s_player;
     if (!s_net || !pl->active || pl->audio_req > 0) return;
+    if (pl->audio_retry_at && (int32_t)(now - pl->audio_retry_at) < 0) return;
     if (pl->state == PS_PLAYURL || pl->state == PS_ERROR || pl->state == PS_IDLE || pl->state == PS_ENDED) return;
     if (pl->state == PS_PAUSED) return;
     if (pl->eof) return;
@@ -5018,6 +5023,7 @@ static void player_request_audio(uint32_t now)
     o.max_body = (pl->seek_phase == 1) ? STREAM_CAP : (CHUNK_BYTES + 8192u);
     pl->audio_req_start = start;
     pl->audio_req_t0 = now;
+    pl->audio_retry_at = 0;
     pl->audio_req = s_net->req_http("GET", pl->cand[pl->ci], s_hdr_range, NULL, 0, &o);
     if (pl->audio_req <= 0) {
         pl->audio_req = 0;
@@ -5157,7 +5163,22 @@ static void poll_player(uint32_t now)
         if (st == NN_REQ_PENDING) {
             if ((int32_t)(now - pl->audio_req_t0) > 30000) {
                 s_net->req_free(pl->audio_req); pl->audio_req = 0;
-                player_fail("音频分片下载超时", -230);
+                if (pl->audio_fails < 2) {
+                    pl->audio_fails++;
+                    pl->audio_retry_at = now + 400u * (uint32_t)pl->audio_fails;
+                    diag_begin("RANGE_RETRY"); diag_kv("reason", (uint32_t)1);
+                    diag_kv("attempt", (uint32_t)pl->audio_fails); diag_end();
+                    s_force_redraw = 1;
+                } else if (pl->seek_phase == 0 && pl->ci + 1 < pl->ncand) {
+                    pl->ci++;
+                    pl->audio_fails = 0;
+                    pl->audio_retry_at = now + 300u;
+                    diag_begin("RANGE_RETRY"); diag_kv("reason", (uint32_t)2);
+                    diag_kv("cand", (uint32_t)pl->ci); diag_end();
+                    s_force_redraw = 1;
+                } else {
+                    player_fail("音频分片下载超时", -230);
+                }
             }
             return;
         }
@@ -5174,8 +5195,18 @@ static void poll_player(uint32_t now)
             }
             diag_begin("RANGE_FAIL"); diag_kv("start", started); diag_kv("status", (uint32_t)status); diag_kv("len", len);
             diag_kv("seek_phase", (uint32_t)pl->seek_phase); diag_end();
+            if (((st != NN_REQ_DONE) || status == 0 || status >= 500) && pl->audio_fails < 2) {
+                pl->audio_fails++;
+                pl->audio_retry_at = now + 400u * (uint32_t)pl->audio_fails;
+                diag_begin("RANGE_RETRY"); diag_kv("reason", (uint32_t)3);
+                diag_kv("status", (uint32_t)status); diag_kv("attempt", (uint32_t)pl->audio_fails); diag_end();
+                s_force_redraw = 1;
+                return;
+            }
             if (pl->seek_phase == 0 && pl->ci + 1 < pl->ncand) {
                 pl->ci++;
+                pl->audio_fails = 0;
+                pl->audio_retry_at = 0;
                 s_force_redraw = 1;
                 player_request_audio(now);
                 return;
@@ -5221,6 +5252,8 @@ static void poll_player(uint32_t now)
             diag_begin("SEEK_AUDIO_OK"); diag_kv("start", started); diag_kv("len", len); diag_kv("base_ms", pl->base_ms); diag_end();
         }
         if (len < CHUNK_BYTES) pl->eof = 1;
+        pl->audio_fails = 0;
+        pl->audio_retry_at = 0;
         diag_begin("RANGE_OK"); diag_kv("start", started); diag_kv("status", (uint32_t)status);
         diag_kv("len", len); diag_kv("loaded", pl->bytes_loaded); diag_kv("eof", (uint32_t)pl->eof); diag_end();
         s_net->req_free(id);
@@ -6291,31 +6324,30 @@ static void draw_search_header(uint32_t *fb, const bili_palette_t *p, uint32_t n
 static void draw_keyboard(uint32_t *fb, const bili_palette_t *p, uint32_t now)
 {
     (void)now;
-    static const char *rows[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
-    gf_rect(fb, 0, 284, RN_SCREEN_W, RN_SCREEN_H - 284, p->bg);
-    gf_rect(fb, 0, 284, RN_SCREEN_W, 1, gf_mix(p->bg, p->border, 85));
-    for (int r = 0; r < 3; r++) {
+    static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
+    gf_rect(fb, 0, 256, RN_SCREEN_W, RN_SCREEN_H - 256, p->bg);
+    gf_rect(fb, 0, 254, RN_SCREEN_W, 1, gf_mix(p->bg, p->border, 85));
+    for (int r = 0; r < 4; r++) {
         int len = (int)strlen(rows[r]);
-        int x0 = 4 + r * 11;
-        int ky = 288 + r * 36;
+        int ky = 260 + r * 34;
         for (int c = 0; c < len; c++) {
-            int kx = x0 + c * 23;
-            gf_rrect(fb, kx, ky, 22, 35, 6, p->card, 1, p->border);
+            int kx = 4 + c * 23;
+            gf_rrect(fb, kx, ky, 22, 30, 6, p->card, 1, p->border);
             char lb[2] = { rows[r][c], 0 };
-            gf_text_mid(fb, kx, ky, 22, 35, lb, RN_FONT_MD, p->ink);
+            gf_text_mid(fb, kx, ky, 22, 30, lb, RN_FONT_MD, p->ink);
         }
-        if (r == 2) {
-            gf_rrect(fb, 190, ky, 42, 35, 6, p->card, 1, p->border);
-            gf_text_mid(fb, 190, ky, 42, 35, "退格", RN_FONT_SM, p->ink);
+        if (r == 3) {
+            gf_rrect(fb, 166, ky, 66, 30, 6, p->card, 1, p->border);
+            gf_text_mid(fb, 166, ky, 66, 30, "退格", RN_FONT_XS, p->ink);
         }
     }
-    int ky = 396;
-    gf_rrect(fb, 4, ky, 118, 35, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 4, ky, 118, 35, "空格", RN_FONT_MD, p->ink);
-    gf_rrect(fb, 124, ky, 54, 35, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 124, ky, 54, 35, "清空", RN_FONT_SM, p->ink);
-    gf_rrect(fb, 180, ky, 56, 35, 6, p->accent, 0, 0);
-    gf_text_mid(fb, 180, ky, 56, 35, "搜索", RN_FONT_MD, p->accent_ink);
+    int ky = 398;
+    gf_rrect(fb, 4, ky, 80, 30, 6, p->card, 1, p->border);
+    gf_text_mid(fb, 4, ky, 80, 30, "空格", RN_FONT_MD, p->ink);
+    gf_rrect(fb, 86, ky, 52, 30, 6, p->card, 1, p->border);
+    gf_text_mid(fb, 86, ky, 52, 30, "清空", RN_FONT_SM, p->ink);
+    gf_rrect(fb, 140, ky, 94, 30, 6, p->accent, 0, 0);
+    gf_text_mid(fb, 140, ky, 94, 30, "搜索", RN_FONT_SM, p->accent_ink);
 }
 
 static void draw_search(uint32_t *fb, uint32_t now)
@@ -6353,7 +6385,6 @@ static void draw_search(uint32_t *fb, uint32_t now)
                 gf_text_mid(fb, 80, 226, 84, 28, pg, RN_FONT_SM, p->muted);
                 gf_rrect(fb, 164, 226, 68, 28, 8, p->card, 1, p->border);
                 gf_text_mid(fb, 164, 226, 68, 28, "下页", RN_FONT_SM, p->ink);
-                gf_text_mid(fb, 12, 258, 216, 14, "点候选上屏 · 整词可输 fangshi", RN_FONT_XS, p->muted);
             } else {
                 gf_text_mid(fb, 12, 232, 216, 16, "点候选上屏 · 整词可输 fangshi", RN_FONT_XS, p->muted);
             }
@@ -6368,8 +6399,8 @@ static void draw_search(uint32_t *fb, uint32_t now)
                 gf_rrect(fb, x, y, 54, 30, 15, p->card, 1, p->border);
                 gf_text_mid(fb, x, y, 54, 30, k_quick[i], RN_FONT_SM, p->ink);
             }
-            gf_text_mid(fb, 16, qy + 106, 208, 18, "英文 / 拼音 / 中文都可以搜", RN_FONT_XS, p->muted);
-            gf_text_mid(fb, 16, qy + 124, 208, 18, "拼音候选在输入框下方，点选上屏", RN_FONT_XS, p->muted);
+            gf_text_mid(fb, 16, qy + 102, 208, 18, "英文 / 拼音 / 中文都可以搜", RN_FONT_XS, p->muted);
+            gf_text_mid(fb, 16, qy + 120, 208, 18, "拼音候选在输入框下方，点选上屏", RN_FONT_XS, p->muted);
         }
         draw_keyboard(fb, p, now);
     } else {
@@ -6778,7 +6809,7 @@ static void handle_search_tap(int x, int y, uint32_t now)
         return;
     }
     if (s_search_editing) {
-        if (y >= 286) {
+        if (y >= 256) {
             int ch = search_key_hit(x, y);
             if (ch) search_key_press(ch);
             return;

@@ -27,7 +27,7 @@
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件与可用的网络连接（Wi‑Fi / 蓝牙网络共享）。
 
-当前源码对应构建 47（`BiliMusic.nanoapp`，**230,468 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic` 与用户提供的 B 站 + 音乐气泡图标（透明底，可见区域与 BT PAN 图标对齐）。
+当前源码对应构建 48（`BiliMusic.nanoapp`，**230,716 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic` 与用户提供的 B 站 + 音乐气泡图标（透明底，可见区域与 BT PAN 图标对齐）。
 
 ## 安装
 
