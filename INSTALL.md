@@ -96,7 +96,7 @@ NanoApps 为两种机型提供了不同的 IPSW：
 5. 按住键盘上的：
    - Windows：**Shift**
    - macOS：**Option**
-   
+
    同时点击界面中的 **“检查更新”**（Check for Update）。
 6. 在弹出的文件选择窗口中，选中下载好的 NanoApps IPSW。
 7. 等待刷写完成。期间不要拔线、不要关闭 iTunes/Finder，也不要让电脑休眠。
