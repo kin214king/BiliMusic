@@ -32,6 +32,12 @@ We are very grateful to these projects and their authors:
   (SocialSisterYi and contributors) — the community API documentation whose
   parameter and error-code references were used for coin, like, comment and
   other endpoints.
+- **DeepKey** — https://github.com/CopyDeep/deepkey (GPL-3.0). The interaction
+  ideas for the nine-key IME (cycling pinyin choices, syllable locking,
+  separator, candidate narrowing and backspace rollback) were informed by its
+  public implementation and tests. No DeepKey Kotlin/Android code, RIME
+  runtime or GPL dictionary data is copied or linked; the C pinyin engine,
+  UI and device-dictionary reader in this repository are independent.
 - **RealNetworks / Helix Community** — the fixed-point HE-AAC decoder.
 - **Project Nayuki** — the QR Code generator library.
 - **Deepseek-一只爱吃大白饭的鱼** — the code, UI/icon refinements,

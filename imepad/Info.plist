@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.imelab</string>
+	<key>CFBundleName</key>		<string>IME Lab</string>
+	<key>CFBundleExecutable</key>	<string>imepad</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>keyboard</string>
+	<key>HBIconColor</key>		<string>#0A84FF</string>
+</dict>
+</plist>

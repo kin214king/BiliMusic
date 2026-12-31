@@ -38,6 +38,33 @@
 #include "bili_wbi.h"
 #include "qrgen.h"
 #include "flacdec.h"
+#include "ime_ui.h"
+
+/* Lock-free monotonic millisecond clock for this app.
+ *
+ * hb_time_uptime_ms() accumulates the low 32-bit microsecond counter in
+ * non-atomic statics.  UI, stream-reader and screen-off worker threads call it
+ * concurrently; a preemption between the counter read and the state update can
+ * make the unsigned delta wrap, jumping the clock by ~71 minutes.  A spinlock
+ * here is unsafe because the stream worker runs at a higher priority than the
+ * UI task (priority inversion can freeze the app).  Read the hardware's 64-bit
+ * high/low counter pair lock-free instead.  The high-low-high retry loop is the
+ * standard wrap-safe read; returning the low 32 bits of milliseconds keeps the
+ * same wrap period as the old accumulator. */
+#define BILI_UPTIME_CNTH (*(volatile uint32_t *)0x3c700080u)
+#define BILI_UPTIME_CNTL (*(volatile uint32_t *)0x3c700084u)
+static uint32_t bili_uptime_ms(void)
+{
+    uint32_t hi1, hi2, lo;
+    do {
+        hi1 = BILI_UPTIME_CNTH;
+        lo = BILI_UPTIME_CNTL;
+        hi2 = BILI_UPTIME_CNTH;
+    } while (hi1 != hi2);
+    uint64_t us = ((uint64_t)hi1 << 32) | lo;
+    return (uint32_t)(us / 1000u);
+}
+#define hb_time_uptime_ms bili_uptime_ms
 
 /* ---- heap/time shims for Helix + NanoNET client (SDK libc has no malloc) ---- */
 void *malloc(size_t n) { return hb_os_alloc((uint32_t)n); }
@@ -107,12 +134,12 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define SET_MODE_Y         356
 #define SET_GENERAL_Y      476
 #define SET_GENERAL_STEP   68
-#define SET_PLAYER_TITLE_Y 628
-#define SET_PLAYER_Y       656
-#define SET_EXP_TITLE_Y    866
-#define SET_EXP_Y          894
+#define SET_PLAYER_TITLE_Y 696
+#define SET_PLAYER_Y       724
+#define SET_EXP_TITLE_Y    934
+#define SET_EXP_Y          962
 #define SET_ROW_H          62
-#define SET_CONTENT_H      1168
+#define SET_CONTENT_H      1236
 /* The resident keeps the app arena and aux BSS alive after a Home exit (they
  * are only drained on the next app launch or Home refresh), and calls
  * prepare_unload before freeing/reinitializing them.  A worker started here
@@ -124,6 +151,7 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define LOG_PATH       "/Data/BiliMusic/session.log"
 #define TEST_MARKER    "/Data/BiliMusic/.selftest"
 #define TEST2_MARKER   "/Data/BiliMusic/.selftest2"
+#define PERF_MARKER    "/Data/BiliMusic/.imeperf"
 
 #define RN_SCREEN_PIX  (RN_SCREEN_W * RN_SCREEN_H)
 #define COVER_W        216
@@ -421,6 +449,7 @@ static int s_show_like = 1;      /* player action row: like button visibility */
 static int s_show_coin = 1;      /* player action row: coin button visibility */
 static int s_show_download = 1;  /* top bar: cache download arrow visibility */
 static int s_auto_aac = 1;       /* lossless: fall back to AAC when link is too slow */
+static int s_zh9 = 0;            /* 0 = 26-key pinyin only, 1 = nine-key pinyin only */
 static int s_cache_limit_idx = 3;   /* cache size cap, index into k_cache_limits (1 GB) */
 static int s_cache_limit_pick = 0;  /* cache-cap chooser modal open */
 static uint64_t s_cache_used;       /* bytes of cached audio (refreshed on scan) */
@@ -528,12 +557,18 @@ static int s_search_return = V_HOME;     /* search back target (independent of p
 static char s_search_input[64];
 static char s_search_query[64];
 static int s_search_editing;
+static int s_search_key_partial;  /* repaint only header + IME strip */
 #define SEARCH_CAND_MAX 64
 static char s_cands[SEARCH_CAND_MAX][24];
 static int s_ncands;
 static int s_cand_off;          /* paging offset: 20 candidates per page */
 static char s_cand_for[32];
 static char s_kb_key[8];
+
+/* shared reusable 9-key / iOS-style keyboard state */
+static ime_ui_t s_ime;
+static int s_ime_ready;
+static int s_perf_host_keys;
 
 /* seek: sidx segment table of the current audio m4s */
 #define MAX_SIDX_SEGS 8192
@@ -908,6 +943,29 @@ static void diag1(const char *tag, const char *a, uint32_t v)
     diag_begin(tag); if (a) diag_ks(a, ""); diag_kv("v", v); diag_end();
 }
 
+/* Shared input-method module.  The dictionary index is built once, on the
+ * first keyboard use, and every later key press is pure memory lookup. */
+static void ime_ensure(void)
+{
+    if (s_ime_ready) return;
+    uint32_t t0 = hb_time_uptime_ms();
+    ime_ui_init(&s_ime, IME_MODE_ZH);
+    ime_ui_set_zh_layout(&s_ime, s_zh9 ? IME_ZH_LAYOUT_9 : IME_ZH_LAYOUT_26);
+    s_ime_ready = 1;
+    diag_begin("IME_INIT");
+    diag_kv("ms", hb_time_uptime_ms() - t0);
+    diag_kv("entries", (uint32_t)ime_t9_index_entries());
+    diag_kv("wbytes", (uint32_t)ime_t9_index_word_bytes());
+    diag_kv("index_ms", (uint32_t)ime_t9_index_build_ms());
+    diag_kv("zh9", (uint32_t)s_zh9);
+    diag_end();
+}
+
+static int ime_is_zh(void)
+{
+    return !s_ime_ready || ime_ui_mode(&s_ime) == IME_MODE_ZH;
+}
+
 /* ======================================================================== */
 /* filesystem / prefs / auth                                                */
 /* ======================================================================== */
@@ -921,12 +979,12 @@ static void ensure_dirs(void)
 
 static void prefs_save(void)
 {
-    uint8_t b[16];
+    uint8_t b[18];
     memset(b, 0, sizeof b);
     b[0] = 'B'; b[1] = 'M'; b[2] = 'T'; b[3] = 'H';
     b[4] = (uint8_t)s_theme;
     b[5] = (uint8_t)s_night;
-    b[6] = 4; b[7] = s_lossless ? 1 : 0;
+    b[6] = 7; b[7] = s_lossless ? 1 : 0;
     b[8] = s_show_status ? 1 : 0;
     b[9] = s_show_dot ? 1 : 0;
     b[10] = s_cache_on ? 1 : 0;
@@ -935,11 +993,13 @@ static void prefs_save(void)
     b[13] = s_show_coin ? 1 : 0;
     b[14] = s_show_download ? 1 : 0;
     b[15] = s_auto_aac ? 1 : 0;
-    hb_fs_write(PREFS_PATH, b, 16);
+    b[16] = 0;                  /* former new-IME switch; the new IME is now mandatory */
+    b[17] = s_zh9 ? 1 : 0;      /* version 7: 1 = nine-key, 0 = 26-key */
+    hb_fs_write(PREFS_PATH, b, 18);
 }
 static void prefs_load(void)
 {
-    uint8_t b[16];
+    uint8_t b[18];
     memset(b, 0, sizeof b);
     s_show_status = 1;          /* old 8-byte files default to shown */
     s_show_dot = 0;             /* opt-in status dot */
@@ -948,6 +1008,7 @@ static void prefs_load(void)
     s_show_coin = 1;
     s_show_download = 1;
     s_auto_aac = 1;
+    s_zh9 = 0;
     s_cache_limit_idx = 3;      /* cache size cap: 1 GB default */
     uint32_t n = hb_fs_read(PREFS_PATH, b, sizeof b);
     if (n >= 8 && b[0] == 'B' && b[1] == 'M' && b[2] == 'T' && b[3] == 'H') {
@@ -971,6 +1032,11 @@ static void prefs_load(void)
         if (n >= 15) s_show_download = b[14] ? 1 : 0;
         /* b[15] was zero padding in build 79-84 files (version byte 3). */
         if (n >= 16 && b[6] >= 4) s_auto_aac = b[15] ? 1 : 0;
+        /* Build 100+: the old "new input method" switch is gone, and b[17]
+         * now means nine-key (the inverse of the old 26-key opt-in).  Only
+         * version 7 files carry the new meaning; older files migrate to the
+         * new setting's default, which is 26-key (nine-key off). */
+        if (n >= 18 && b[6] >= 7) s_zh9 = b[17] ? 1 : 0;
     }
     if (s_theme < 0 || s_theme > 3) s_theme = 0;
     if (s_night < 0 || s_night > 1) s_night = 0;
@@ -982,6 +1048,7 @@ static void prefs_load(void)
     if (s_show_coin < 0 || s_show_coin > 1) s_show_coin = 1;
     if (s_show_download < 0 || s_show_download > 1) s_show_download = 1;
     if (s_auto_aac < 0 || s_auto_aac > 1) s_auto_aac = 1;
+    if (s_zh9 < 0 || s_zh9 > 1) s_zh9 = 0;
     if (s_cache_limit_idx < 0 || s_cache_limit_idx >= CACHE_LIMIT_OPTIONS) s_cache_limit_idx = 3;
 }
 
@@ -3139,37 +3206,15 @@ static void open_search(void)
     s_search_return = (s_view == V_CHANNEL) ? V_CHANNEL : V_HOME;
     s_view = V_SEARCH;
     s_search_editing = 1;
+    ime_ensure();
+    ime_ui_reset_composition(&s_ime);
+    ime_ui_set_action_label(&s_ime, "搜索");
     s_search_input[0] = 0;
     s_search_query[0] = 0;
     s_ncands = 0;
     s_cand_off = 0;
     memset(&s_feeds[FEED_SEARCH], 0, sizeof(feed_t));
     s_force_redraw = 1;
-}
-
-/* 0 = none, letters/space, 0x08 backspace, 0x01 clear, 0x02 submit */
-static int search_key_hit(int x, int y)
-{
-    /* Same 4-row layout as the comment keyboard: digits, qwerty, asdf, zxcv. */
-    static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
-    if (y >= 398 && y < 432) {
-        if (x >= 4 && x < 84) return ' ';
-        if (x >= 86 && x < 138) return 0x01;
-        if (x >= 140 && x < 234) return 0x02;
-        return 0;
-    }
-    if (y < 260) return 0;
-    int row = (y - 260) / 34;
-    if (row < 0 || row > 3) return 0;
-    int ky = 260 + row * 34;
-    if (y >= ky + 30) return 0;
-    int len = (int)strlen(rows[row]);
-    for (int c = 0; c < len; c++) {
-        int kx = 4 + c * 23;
-        if (x >= kx && x < kx + 22) return (unsigned char)rows[row][c];
-    }
-    if (row == 3 && x >= 166 && x < 232) return 0x08;
-    return 0;
 }
 
 static void search_key_press(int ch)
@@ -3193,6 +3238,45 @@ static void search_key_press(int ch)
         s_search_input[n + 1] = 0;
         search_input_changed();
     }
+}
+
+static void search_delete_last_char(void)
+{
+    int n = gf_str_len(s_search_input);
+    if (n <= 0) return;
+    int k = n - 1;
+    while (k > 0 && ((unsigned char)s_search_input[k] & 0xC0) == 0x80) k--;
+    s_search_input[k] = 0;
+}
+
+static void search_ime_append(const char *text)
+{
+    if (!text || !text[0]) return;
+    int n = gf_str_len(s_search_input);
+    int a = gf_str_len(text);
+    if (n + a >= (int)sizeof s_search_input) a = (int)sizeof s_search_input - 1 - n;
+    if (a <= 0) return;
+    memcpy(s_search_input + n, text, (size_t)a);
+    s_search_input[n + a] = 0;
+}
+
+static void search_ime_event(const ime_event_t *ev)
+{
+    if (ev->type == IME_EVENT_TEXT || ev->type == IME_EVENT_ACTION ||
+        ev->type == IME_EVENT_LANG) {
+        if (ev->text[0]) search_ime_append(ev->text);
+    }
+    if (ev->type == IME_EVENT_BACKSPACE) search_delete_last_char();
+    if (ev->type == IME_EVENT_LANG) {
+        if (ime_is_zh()) {
+            s_ncands = 0;
+            s_cand_off = 0;
+        } else {
+            pinyin_refresh();
+        }
+    }
+    if (ev->type == IME_EVENT_ACTION) { search_submit(); return; }
+    s_force_redraw = 1;
 }
 
 /* ======================================================================== */
@@ -4396,6 +4480,9 @@ static void comment_edit_open(const comment_t *reply)
     s_cedit_text[0] = 0;
     s_cedit_pinyin[0] = 0;
     s_cedit_ncands = 0;
+    ime_ensure();
+    ime_ui_reset_composition(&s_ime);
+    ime_ui_set_action_label(&s_ime, "发送");
     s_cedit_err[0] = 0;
     s_cedit_sending = 0;
     s_comment_notice[0] = 0;
@@ -4568,6 +4655,51 @@ static void comment_edit_submit(uint32_t now)
         diag_begin("COMMENT_SEND_REQ"); diag_ks("aid", s_comment_aid);
         diag_kv("chars", (uint32_t)gf_str_len(s_cedit_text));
         diag_kv("reply", (uint32_t)(root ? 1 : 0)); diag_kv("wbi", (uint32_t)(wrid[0] ? 1 : 0)); diag_end();
+    }
+    s_force_redraw = 1;
+}
+
+static void cedit_delete_last_utf8(void)
+{
+    int n = gf_str_len(s_cedit_text);
+    if (n <= 0) return;
+    int k = n - 1;
+    while (k > 0 && ((unsigned char)s_cedit_text[k] & 0xC0) == 0x80) k--;
+    s_cedit_text[k] = 0;
+}
+
+static void comment_ime_event(const ime_event_t *ev, uint32_t now)
+{
+    if (ev->type == IME_EVENT_NONE) return;
+    if (ev->type == IME_EVENT_TEXT || ev->type == IME_EVENT_ACTION ||
+        ev->type == IME_EVENT_LANG) {
+        s_cedit_err[0] = 0;
+        if (ev->text[0] && !cedit_append(ev->text)) {
+            cedit_error("评论太长");
+            return;
+        }
+    }
+    if (ev->type == IME_EVENT_BACKSPACE) {
+        s_cedit_err[0] = 0;
+        cedit_delete_last_utf8();
+    }
+    if (ev->type == IME_EVENT_LANG) {
+        if (ime_is_zh()) {
+            /* English QWERTY's legacy uncommitted pinyin becomes text. */
+            if (s_cedit_pinyin[0] && !cedit_commit_pending(0)) {
+                cedit_error("评论太长");
+                return;
+            }
+            s_cedit_ncands = 0;
+        } else {
+            s_cedit_pinyin[0] = 0;
+            s_cedit_ncands = 0;
+        }
+        s_force_redraw = 1;
+    }
+    if (ev->type == IME_EVENT_ACTION) {
+        comment_edit_submit(now);
+        return;
     }
     s_force_redraw = 1;
 }
@@ -8467,6 +8599,11 @@ static void draw_themes(uint32_t *fb, uint32_t now)
     gf_text(fb, 28, gy + 6 + oy, 140, "播放状态点", RN_FONT_MD, p->ink, false);
     gf_text(fb, 28, gy + 28 + oy, 150, "异常时显示红点", RN_FONT_XS, p->muted, false);
     draw_setting_switch(fb, p, 174, gy + 17 + oy, s_show_dot);
+    gy += SET_GENERAL_STEP;
+    gf_rrect(fb, 16, gy + oy, 208, 60, 12, p->card, 1, p->border);
+    gf_text(fb, 28, gy + 6 + oy, 140, "输入法设置", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, gy + 28 + oy, 150, "开启九键，关闭为26键", RN_FONT_XS, p->muted, false);
+    draw_setting_switch(fb, p, 174, gy + 17 + oy, s_zh9);
 
     /* 播放器：三个独立显示开关（点赞 / 投币 / 下载箭头） */
     gf_text(fb, 16, SET_PLAYER_TITLE_Y + oy, 180, "播放器", RN_FONT_MD, p->accent, false);
@@ -8569,48 +8706,29 @@ static void draw_search_header(uint32_t *fb, const bili_palette_t *p, uint32_t n
     gf_text(fb, 48, 12, 170, "搜索", RN_FONT_XL, p->header_ink, false);
     gf_rrect(fb, 10, 52, 220, 36, 18, p->card, 1, s_search_editing ? p->accent : p->border);
     gf_icon_search(fb, 29, 70, s_search_editing ? p->accent : p->muted, p->card);
-    if (!s_search_input[0]) {
+    char pv[40];
+    pv[0] = 0;
+    if (s_search_editing && ime_is_zh()) ime_ui_preview(&s_ime, pv, sizeof pv);
+    if (!s_search_input[0] && !pv[0]) {
         gf_text_vmid(fb, 43, 52, 152, 36, "搜索视频 / UP 主", RN_FONT_MD, p->muted);
     } else {
         char disp[72];
         gf_copy(disp, sizeof disp, s_search_input);
+        if (pv[0]) gf_append(disp, sizeof disp, pv);
         if (s_search_editing && ((now / 450u) & 1u)) gf_append(disp, sizeof disp, "|");
         gf_text_vmid(fb, 43, 52, 152, 36, disp, RN_FONT_MD, p->ink);
+        if (s_search_editing && pv[0]) {
+            int cw = 0, pw = 0;
+            rn_text_measure(s_search_input, RN_FONT_MD, false, &cw, 0);
+            rn_text_measure(pv, RN_FONT_MD, false, &pw, 0);
+            if (cw + pw < 148) gf_rect(fb, 43 + cw, 82, pw, 1, p->accent);
+        }
     }
-    if (s_search_input[0]) {
+    if (s_search_input[0] || pv[0]) {
         gf_line(fb, 210, 64, 220, 76, 2, p->muted);
         gf_line(fb, 220, 64, 210, 76, 2, p->muted);
     }
     gf_rect(fb, 12, 88, RN_SCREEN_W - 24, 1, gf_mix(p->bg, p->border, 80));
-}
-
-static void draw_keyboard(uint32_t *fb, const bili_palette_t *p, uint32_t now)
-{
-    (void)now;
-    static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
-    gf_rect(fb, 0, 256, RN_SCREEN_W, RN_SCREEN_H - 256, p->bg);
-    gf_rect(fb, 0, 254, RN_SCREEN_W, 1, gf_mix(p->bg, p->border, 85));
-    for (int r = 0; r < 4; r++) {
-        int len = (int)strlen(rows[r]);
-        int ky = 260 + r * 34;
-        for (int c = 0; c < len; c++) {
-            int kx = 4 + c * 23;
-            gf_rrect(fb, kx, ky, 22, 30, 6, p->card, 1, p->border);
-            char lb[2] = { rows[r][c], 0 };
-            gf_text_mid(fb, kx, ky, 22, 30, lb, RN_FONT_MD, p->ink);
-        }
-        if (r == 3) {
-            gf_rrect(fb, 166, ky, 66, 30, 6, p->card, 1, p->border);
-            gf_text_mid(fb, 166, ky, 66, 30, "退格", RN_FONT_XS, p->ink);
-        }
-    }
-    int ky = 398;
-    gf_rrect(fb, 4, ky, 80, 30, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 4, ky, 80, 30, "空格", RN_FONT_MD, p->ink);
-    gf_rrect(fb, 86, ky, 52, 30, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 86, ky, 52, 30, "清空", RN_FONT_SM, p->ink);
-    gf_rrect(fb, 140, ky, 94, 30, 6, p->accent, 0, 0);
-    gf_text_mid(fb, 140, ky, 94, 30, "搜索", RN_FONT_SM, p->accent_ink);
 }
 
 static void draw_search(uint32_t *fb, uint32_t now)
@@ -8618,7 +8736,21 @@ static void draw_search(uint32_t *fb, uint32_t now)
     const bili_palette_t *p = pal();
     gf_rect(fb, 0, 0, RN_SCREEN_W, RN_SCREEN_H, p->bg);
     if (s_search_editing) {
-        if (s_ncands > 0) {
+        if (ime_is_zh()) {
+            int layout26 = s_ime_ready && ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_26;
+            gf_text(fb, 16, 96, 120, layout26 ? "26键拼音" : "九键拼音", RN_FONT_MD, p->ink, false);
+            gf_text_right(fb, 124, 98, 100, 18, "地球键切换英文", RN_FONT_XS, p->muted);
+            for (int i = 0; i < 8; i++) {
+                int col = i % 4, row = i / 4;
+                int x = 10 + col * 58;
+                int y = 124 + row * 38;
+                gf_rrect(fb, x, y, 54, 30, 15, p->card, 1, p->border);
+                gf_text_mid(fb, x, y, 54, 30, k_quick[i], RN_FONT_SM, p->ink);
+            }
+            gf_text_mid(fb, 16, 198, 208, 14,
+                        layout26 ? "输入全拼字母，点候选上屏" : "输入数字拼音，点候选上屏",
+                        RN_FONT_XS, p->muted);
+        } else if (s_ncands > 0) {
             /* 4x4 grid, 16 candidates per page.  The old UI could only show the
              * first five; shi alone has 38 entries (式 is #23), which made whole
              * words impossible to pick.  Paging exposes all of them. */
@@ -8665,12 +8797,23 @@ static void draw_search(uint32_t *fb, uint32_t now)
             gf_text_mid(fb, 16, qy + 102, 208, 18, "英文 / 拼音 / 中文都可以搜", RN_FONT_XS, p->muted);
             gf_text_mid(fb, 16, qy + 120, 208, 18, "拼音候选在输入框下方，点选上屏", RN_FONT_XS, p->muted);
         }
-        draw_keyboard(fb, p, now);
+        if (ime_is_zh()) ime_ui_draw_zh(&s_ime, fb, now);
+        else ime_ui_draw_en(&s_ime, fb, now);
     } else {
         draw_feed_list(fb, p, &s_feeds[FEED_SEARCH], now, "搜索");
     }
     draw_search_header(fb, p, now);
     if (!s_search_editing) draw_mini_player(fb, p, now);
+}
+
+/* Fast path for Chinese key presses: the key grid itself is static, so keep it
+ * on the framebuffer and repaint only the header (input/cursor) and the IME
+ * candidate strip.  Page/language changes and submit still use the full draw. */
+static void draw_search_key_update(uint32_t *fb, uint32_t now)
+{
+    const bili_palette_t *p = pal();
+    ime_ui_draw_zh_strip(&s_ime, fb);
+    draw_search_header(fb, p, now);
 }
 
 /* ======================================================================== */
@@ -8737,6 +8880,7 @@ static int cedit_wrap(const char *text, char out[COMMENT_EDIT_LINES][COMMENT_EDI
 static void draw_comment_edit(uint32_t *fb, uint32_t now)
 {
     const bili_palette_t *p = pal();
+    int zh = ime_is_zh();
     gf_rect(fb, 0, 0, RN_SCREEN_W, RN_SCREEN_H, p->bg);
     if (p->skeuo_header) gf_vgrad(fb, 0, 0, RN_SCREEN_W, 48, p->header_top, p->header_bot);
     gf_icon_back(fb, 24, 24, p->header_ink);
@@ -8755,13 +8899,17 @@ static void draw_comment_edit(uint32_t *fb, uint32_t now)
         gf_text(fb, 20, 60, 200, fit, RN_FONT_SM, p->accent, false);
         text_top = 80;
     }
-    int has_input = s_cedit_text[0] != 0 || s_cedit_pinyin[0] != 0;
+    char pv[40];
+    pv[0] = 0;
+    if (zh) ime_ui_preview(&s_ime, pv, sizeof pv);
+    int has_input = s_cedit_text[0] != 0 || (zh ? pv[0] != 0 : s_cedit_pinyin[0] != 0);
     if (!has_input) {
         gf_text(fb, 20, text_top + 2, 200, "写点什么…", RN_FONT_SM, p->muted, false);
     } else {
         s_cedit_display[0] = 0;
         gf_copy(s_cedit_display, sizeof s_cedit_display, s_cedit_text);
-        gf_append(s_cedit_display, sizeof s_cedit_display, s_cedit_pinyin);
+        if (zh) gf_append(s_cedit_display, sizeof s_cedit_display, pv);
+        else gf_append(s_cedit_display, sizeof s_cedit_display, s_cedit_pinyin);
         if ((now / 450u) & 1u) gf_append(s_cedit_display, sizeof s_cedit_display, "|");
         char lines[COMMENT_EDIT_LINES][COMMENT_EDIT_LINE_CAP];
         int nl = cedit_wrap(s_cedit_display, lines, 198);
@@ -8773,9 +8921,16 @@ static void draw_comment_edit(uint32_t *fb, uint32_t now)
             gf_text(fb, 20, y, 200, lines[nl - show + i], RN_FONT_SM, p->ink, false);
         }
     }
+    if (zh && (s_cedit_err[0] || s_cedit_sending)) {
+        gf_rect(fb, 13, 184, 214, 18, p->card);
+        const char *msg = s_cedit_sending ? "正在发送，请稍候…" : s_cedit_err;
+        char fit[96];
+        rn_utf8_fit_ellipsis(msg, RN_FONT_XS, false, 204, fit);
+        gf_text_mid(fb, 18, 185, 204, 16, fit, RN_FONT_XS, p->accent);
+    }
 
-    /* pinyin candidates */
-    if (s_cedit_ncands > 0) {
+    /* legacy pinyin candidates (English QWERTY mode only) */
+    if (!zh && s_cedit_ncands > 0) {
         for (int i = 0; i < s_cedit_ncands; i++) {
             int x = 8 + i * 45;
             gf_rrect(fb, x, 207, 43, 28, 8, gf_mix(p->card, p->accent, 22), 1, p->border);
@@ -8784,47 +8939,24 @@ static void draw_comment_edit(uint32_t *fb, uint32_t now)
             gf_text_mid(fb, x, 207, 43, 28, fit, RN_FONT_SM, p->ink);
         }
     }
-    /* one status/hint line.  A real error takes priority over the typing hint. */
-    const char *hint;
-    uint32_t hint_ink = p->muted;
-    if (s_cedit_err[0]) { hint = s_cedit_err; hint_ink = p->accent; }
-    else if (s_cedit_sending) hint = "正在发送，请稍候…";
-    else if (!wbi_ready()) hint = "正在准备发送环境…";
-    else if (s_cedit_pinyin[0] && s_cedit_ncands == 0) hint = "无候选：按空格上屏字母";
-    else if (s_cedit_pinyin[0]) hint = "点候选上屏，或按空格保留字母";
-    else hint = "数字 / 英文 / 拼音点候选上屏";
-    char hfit[96];
-    rn_utf8_fit_ellipsis(hint, RN_FONT_XS, false, 216, hfit);
-    gf_text_mid(fb, 12, 240, 216, 14, hfit, RN_FONT_XS, hint_ink);
-
-    /* keyboard: 4 rows of 30px keys + a bottom action row */
-    gf_rect(fb, 0, 256, RN_SCREEN_W, RN_SCREEN_H - 256, p->bg);
-    gf_rect(fb, 0, 254, RN_SCREEN_W, 1, gf_mix(p->bg, p->border, 85));
-    static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
-    for (int r = 0; r < 4; r++) {
-        int len = (int)strlen(rows[r]);
-        int ky = 260 + r * 34;
-        for (int c = 0; c < len; c++) {
-            int kx = 4 + c * 23;
-            gf_rrect(fb, kx, ky, 22, 30, 6, p->card, 1, p->border);
-            char lb[2] = { rows[r][c], 0 };
-            gf_text_mid(fb, kx, ky, 22, 30, lb, RN_FONT_MD, p->ink);
-        }
-        if (r == 3) {
-            gf_rrect(fb, 166, ky, 66, 30, 6, p->card, 1, p->border);
-            gf_text_mid(fb, 166, ky, 66, 30, "退格", RN_FONT_XS, p->ink);
-        }
+    if (!zh) {
+        /* one status/hint line for the legacy English/pinyin keyboard. */
+        const char *hint;
+        uint32_t hint_ink = p->muted;
+        if (s_cedit_err[0]) { hint = s_cedit_err; hint_ink = p->accent; }
+        else if (s_cedit_sending) hint = "正在发送，请稍候…";
+        else if (!wbi_ready()) hint = "正在准备发送环境…";
+        else if (s_cedit_pinyin[0] && s_cedit_ncands == 0) hint = "无候选：按空格上屏字母";
+        else if (s_cedit_pinyin[0]) hint = "点候选上屏，或按空格保留字母";
+        else hint = "数字 / 英文 / 拼音点候选上屏";
+        char hfit[96];
+        rn_utf8_fit_ellipsis(hint, RN_FONT_XS, false, 216, hfit);
+        gf_text_mid(fb, 12, 240, 216, 14, hfit, RN_FONT_XS, hint_ink);
+        ime_ui_set_action_label(&s_ime, s_cedit_sending ? "发送中" : "发送");
+        ime_ui_draw_en(&s_ime, fb, now);
+    } else {
+        ime_ui_draw_zh(&s_ime, fb, now);
     }
-    int ky = 398;
-    gf_rrect(fb, 4, ky, 80, 30, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 4, ky, 80, 30, "空格", RN_FONT_MD, p->ink);
-    gf_rrect(fb, 86, ky, 52, 30, 6, p->card, 1, p->border);
-    gf_text_mid(fb, 86, ky, 52, 30, "清空", RN_FONT_SM, p->ink);
-    int send_ready = !s_cedit_sending && wbi_ready();
-    gf_rrect(fb, 140, ky, 94, 30, 6,
-             send_ready ? p->accent : gf_mix(p->card, p->accent, 25), 0, 0);
-    const char *send_lb = s_cedit_sending ? "发送中…" : (wbi_ready() ? "发送" : "准备中…");
-    gf_text_mid(fb, 140, ky, 94, 30, send_lb, RN_FONT_SM, send_ready ? p->accent_ink : p->muted);
 }
 
 static void draw_comments(uint32_t *fb, uint32_t now)
@@ -9061,22 +9193,72 @@ static void handle_search_tap(int x, int y, uint32_t now)
         return;
     }
     if (y >= 50 && y < 90 && x >= 8 && x <= 232) {
-        if (x >= 202 && s_search_input[0]) {
+        int ime_comp = s_ime_ready && ime_is_zh() && ime_ui_composing(&s_ime);
+        if (x >= 202 && (s_search_input[0] || ime_comp)) {
             s_search_input[0] = 0;
+            if (ime_comp) ime_ui_reset_composition(&s_ime);
             search_input_changed();
             return;
         }
         if (!s_search_editing) {
             s_search_editing = 1;
-            pinyin_refresh();
+            ime_ensure();
+            ime_ui_reset_composition(&s_ime);
+            if (ime_is_zh()) {
+                s_ncands = 0;
+                s_cand_off = 0;
+            } else {
+                pinyin_refresh();
+            }
             s_force_redraw = 1;
         }
         return;
     }
     if (s_search_editing) {
+        ime_event_t ev;
+        if (ime_is_zh()) {
+            if (y >= IME_PANEL_Y) {
+                int before_zh_page = s_ime.zh_page;
+                int before_q_page = s_ime.q_page;
+                int before_layout = ime_ui_zh_layout(&s_ime);
+                int before_shift = s_ime.q_shift;
+                s_search_key_partial = 0;
+                s_perf_host_keys++;
+                ime_ui_tap_zh(&s_ime, x, y, now, &ev);
+                search_ime_event(&ev);
+                if (s_view == V_SEARCH && s_search_editing &&
+                    ime_ui_mode(&s_ime) == IME_MODE_ZH &&
+                    ime_ui_zh_layout(&s_ime) == before_layout &&
+                    s_ime.zh_page == before_zh_page &&
+                    s_ime.q_page == before_q_page &&
+                    s_ime.q_shift == before_shift &&
+                    ((before_layout == IME_ZH_LAYOUT_9 && before_zh_page == 0) ||
+                     (before_layout == IME_ZH_LAYOUT_26 && before_q_page == 0)) &&
+                    ev.type != IME_EVENT_LANG && ev.type != IME_EVENT_ACTION &&
+                    ev.type != IME_EVENT_KEY) {
+                    s_search_key_partial = 1;
+                }
+                return;
+            }
+            for (int i = 0; i < 8; i++) {
+                int col = i % 4, row = i / 4;
+                int cx = 10 + col * 58, cy = 124 + row * 38;
+                if (x >= cx && x < cx + 54 && y >= cy && y < cy + 30) {
+                    gf_copy(s_search_input, sizeof s_search_input, k_quick[i]);
+                    ime_ui_reset_composition(&s_ime);
+                    s_ncands = 0;
+                    s_cand_off = 0;
+                    search_submit();
+                    return;
+                }
+            }
+            return;
+        }
         if (y >= 256) {
-            int ch = search_key_hit(x, y);
-            if (ch) search_key_press(ch);
+            ime_ui_tap_en(&s_ime, x, y, now, &ev);
+            if (ev.type == IME_EVENT_KEY) search_key_press(ev.key);
+            else if (ev.type == IME_EVENT_LANG) search_ime_event(&ev);
+            s_force_redraw = 1;
             return;
         }
         if (s_ncands > 0) {
@@ -9119,7 +9301,7 @@ static void handle_search_tap(int x, int y, uint32_t now)
             }
             return;
         }
-        int qy = s_ncands > 0 ? 136 : 116;
+        int qy = 116;
         for (int i = 0; i < 8; i++) {
             int col = i % 4, row = i / 4;
             int cx = 10 + col * 58, cy = qy + 26 + row * 38;
@@ -9147,37 +9329,31 @@ static void comment_edit_tap(int x, int y, uint32_t now)
 {
     if (y < 48 && x < 56) { comment_edit_close(); return; }
     if (s_cedit_sending) return;
+    if (ime_is_zh()) {
+        if (y >= IME_PANEL_Y) {
+            ime_event_t ev;
+            ime_ui_tap_zh(&s_ime, x, y, now, &ev);
+            comment_ime_event(&ev, now);
+            s_force_redraw = 1;
+        }
+        return;
+    }
+    /* English QWERTY keeps the legacy pinyin candidate strip and logic. */
     if (s_cedit_ncands > 0 && y >= 206 && y <= 236 && x >= 8 && x <= 232) {
         int ci = (x - 8) / 45;
         if (ci >= 0 && ci < s_cedit_ncands) comment_edit_candidate(ci);
         return;
     }
-    if (y >= 260 && y < 394) {
-        int row = (y - 260) / 34;
-        int ky = 260 + row * 34;
-        if (row < 0 || row >= 4 || y >= ky + 30) return;
-        if (row == 3) {
-            if (x >= 166 && x <= 232) { comment_edit_key(0x08, now); return; }
+    if (y >= 256) {
+        ime_event_t ev;
+        ime_ui_tap_en(&s_ime, x, y, now, &ev);
+        if (ev.type == IME_EVENT_KEY) {
+            if (ev.key == IME_KEY_ACTION) comment_edit_submit(now);
+            else comment_edit_key(ev.key, now);
+        } else if (ev.type == IME_EVENT_LANG) {
+            comment_ime_event(&ev, now);
         }
-        static const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl,", "zxcvbnm" };
-        int len = (int)strlen(rows[row]);
-        for (int c = 0; c < len; c++) {
-            int kx = 4 + c * 23;
-            if (x >= kx && x < kx + 23) { comment_edit_key((unsigned char)rows[row][c], now); return; }
-        }
-        return;
-    }
-    if (y >= 397 && y <= 429) {
-        if (x >= 4 && x <= 84) comment_edit_key(' ', now);
-        else if (x >= 86 && x <= 138) comment_edit_key(0x01, now);
-        else if (x >= 140 && x <= 234) {
-            if (!wbi_ready()) {
-                wbi_prepare();
-                cedit_error("正在准备发送环境，请稍候再试");
-            } else {
-                comment_edit_submit(now);
-            }
-        }
+        s_force_redraw = 1;
     }
 }
 
@@ -9350,6 +9526,23 @@ static void handle_tap(int x, int y, uint32_t now)
                 s_show_dot = !s_show_dot;
                 prefs_save();
                 diag_begin("STATUS_DOT"); diag_kv("on", (uint32_t)s_show_dot); diag_end();
+                s_force_redraw = 1;
+                return;
+            }
+            gy += SET_GENERAL_STEP;
+            if (cy >= gy && cy < gy + 60 && x >= 16 && x < 224) {
+                s_zh9 = !s_zh9;
+                if (s_ime_ready)
+                    ime_ui_set_zh_layout(&s_ime, s_zh9 ? IME_ZH_LAYOUT_9 : IME_ZH_LAYOUT_26);
+                s_ncands = 0;
+                s_cand_off = 0;
+                s_cedit_ncands = 0;
+                s_cedit_pinyin[0] = 0;
+                prefs_save();
+                diag_begin("IME_SETTING");
+                diag_kv("nine", (uint32_t)s_zh9);
+                if (s_ime_ready) diag_kv("layout", (uint32_t)ime_ui_zh_layout(&s_ime));
+                diag_end();
                 s_force_redraw = 1;
                 return;
             }
@@ -9770,11 +9963,46 @@ typedef struct {
     uint32_t seek_target;
     int fav_added;
     int tail_mode;       /* short focused run (.selftest2) */
+    int perf_mode;       /* audio-playing input latency run (.imeperf) */
     int last_logged_step;
     int follow_initial;
     int follow_toggled;
 } selftest_t;
 static selftest_t s_test;
+
+/* Wall-clock statistics for input latency while audio is playing.  The frame
+ * heartbeat is 60 Hz; gaps/latencies >34 ms count as a dropped frame. */
+typedef struct {
+    int measuring;
+    uint32_t last_frame_ms;
+    uint32_t frames;
+    uint32_t gaps, gap_sum_ms, gap_max_ms, gap_over20, gap_over34;
+    uint32_t work_sum_ms, work_max_ms;
+    uint32_t lock_sum_ms, lock_max_ms;
+    uint32_t poll_sum_ms, poll_max_ms;
+    uint32_t draw_n, draw_sum_ms, draw_max_ms;
+    uint32_t partial_n, full_n;
+    uint32_t key_n, key_sum_ms, key_max_ms;
+    uint32_t key_down_ms;
+    int key_pending;
+    uint32_t not_playing;
+    uint32_t play0_ms;
+} ime_perf_stats_t;
+static ime_perf_stats_t s_pstats;
+
+typedef struct {
+    int phase;           /* 0 = nine-key run, 1 = 26-key run */
+    uint32_t state_t0;
+    int key_i;
+    int total_taps;
+    int round_taps;
+    int rounds;
+    int ok;
+    int nine_ok, p26_ok;
+    int nine_text_ok, p26_text_ok;
+    int setting_ok;
+} ime_perf_run_t;
+static ime_perf_run_t s_perf;
 
 enum {
     TS_WAIT_FEED = 1, TS_WAIT_PLAYER, TS_WAIT_PAUSE, TS_WAIT_RESUME,
@@ -9826,17 +10054,351 @@ static int selftest_avatars_ready(void)
     return n;
 }
 
+/* ---------------------------------------------------------------------- */
+/* audio-playing input latency probe (.imeperf)                           */
+/* ---------------------------------------------------------------------- */
+static const uint16_t k_perf9_keys[4][2] = {
+    { 73, 323 }, { 120, 366 }, { 73, 323 }, { 20, 246 } /* 4 / 8 / 4 / first candidate */
+};
+static const uint16_t k_perf26_keys[6][2] = {
+    { 165, 362 }, { 176, 278 }, { 142, 320 }, { 28, 320 }, { 199, 278 },
+    { 20, 237 } /* n / i / h / a / o / first candidate */
+};
+
+static void perf_goto(int step, uint32_t wait_ms, uint32_t now)
+{
+    s_test.step = step;
+    s_test.wait_until = now + wait_ms;
+    s_perf.state_t0 = now;
+}
+
+static void perf_stats_begin(uint32_t now)
+{
+    memset(&s_pstats, 0, sizeof s_pstats);
+    s_pstats.measuring = 1;
+    s_pstats.play0_ms = player_elapsed_ms();
+    (void)now;
+}
+
+static void perf_frame_begin(uint32_t frame_t0)
+{
+    if (!s_pstats.measuring) return;
+    uint32_t enter = hb_time_uptime_ms();
+    uint32_t lock_ms = enter - frame_t0;
+    s_pstats.lock_sum_ms += lock_ms;
+    if (lock_ms > s_pstats.lock_max_ms) s_pstats.lock_max_ms = lock_ms;
+    uint32_t now = frame_t0;
+    if (s_pstats.last_frame_ms) {
+        uint32_t gap = now - s_pstats.last_frame_ms;
+        s_pstats.gaps++;
+        s_pstats.gap_sum_ms += gap;
+        if (gap > s_pstats.gap_max_ms) s_pstats.gap_max_ms = gap;
+        if (gap > 20u) s_pstats.gap_over20++;
+        if (gap >= 34u) s_pstats.gap_over34++;
+    }
+    s_pstats.last_frame_ms = now;
+    s_pstats.frames++;
+    if (s_player.state != PS_PLAYING) s_pstats.not_playing++;
+}
+
+static void perf_frame_end(uint32_t frame_t0)
+{
+    if (!s_pstats.measuring) return;
+    uint32_t end = hb_time_uptime_ms();
+    uint32_t work = end - frame_t0;
+    s_pstats.work_sum_ms += work;
+    if (work > s_pstats.work_max_ms) s_pstats.work_max_ms = work;
+    if (s_pstats.key_pending) {
+        uint32_t lat = end - s_pstats.key_down_ms;
+        s_pstats.key_pending = 0;
+        s_pstats.key_n++;
+        s_pstats.key_sum_ms += lat;
+        if (lat > s_pstats.key_max_ms) s_pstats.key_max_ms = lat;
+    }
+}
+
+static int perf_text_matches(int nine)
+{
+    static const char k9_expect[] = "会会会会会会会会会会";
+    static const char k26_expect[] = "你好你好你好你好你好你好你好你好";
+    return nine ? strcmp(s_search_input, k9_expect) == 0
+                : strcmp(s_search_input, k26_expect) == 0;
+}
+
+static void perf_report(const char *tag, int nine)
+{
+    s_pstats.measuring = 0;
+    uint32_t play1 = player_elapsed_ms();
+    uint32_t pdelta = play1 - s_pstats.play0_ms;
+    int text_ok = perf_text_matches(nine);
+    uint32_t key_expected = nine ? 40u : 48u;
+    int ok = (s_zh9 == (nine ? 1 : 0)) && text_ok &&
+             s_pstats.key_n == key_expected &&
+             s_player.state == PS_PLAYING && pdelta > 500u &&
+             !ime_ui_composing(&s_ime);
+    const audio_out_t *ao = ao_sfx();
+    diag_begin("IME_PERF");
+    diag_ks("tag", tag);
+    diag_ks("mode", nine ? "9" : "26");
+    diag_kv("keys", s_pstats.key_n);
+    diag_kv("hostkeys", (uint32_t)s_perf_host_keys);
+    diag_kv("frames", s_pstats.frames);
+    diag_kv("gaps", s_pstats.gaps);
+    diag_kv("gap_avg10", s_pstats.gaps ? (s_pstats.gap_sum_ms * 10u) / s_pstats.gaps : 0u);
+    diag_kv("gap_max", s_pstats.gap_max_ms);
+    diag_kv("gap20", s_pstats.gap_over20);
+    diag_kv("gap34", s_pstats.gap_over34);
+    diag_kv("work_avg10", s_pstats.frames ? (s_pstats.work_sum_ms * 10u) / s_pstats.frames : 0u);
+    diag_kv("work_max", s_pstats.work_max_ms);
+    diag_kv("lock_avg10", s_pstats.frames ? (s_pstats.lock_sum_ms * 10u) / s_pstats.frames : 0u);
+    diag_kv("lock_max", s_pstats.lock_max_ms);
+    diag_kv("poll_avg10", s_pstats.frames ? (s_pstats.poll_sum_ms * 10u) / s_pstats.frames : 0u);
+    diag_kv("poll_max", s_pstats.poll_max_ms);
+    diag_kv("draw_n", s_pstats.draw_n);
+    diag_kv("draw_avg10", s_pstats.draw_n ? (s_pstats.draw_sum_ms * 10u) / s_pstats.draw_n : 0u);
+    diag_kv("draw_max", s_pstats.draw_max_ms);
+    diag_kv("partial_n", s_pstats.partial_n);
+    diag_kv("full_n", s_pstats.full_n);
+    diag_kv("key_avg10", s_pstats.key_n ? (s_pstats.key_sum_ms * 10u) / s_pstats.key_n : 0u);
+    diag_kv("key_max", s_pstats.key_max_ms);
+    diag_kv("notplay", s_pstats.not_playing);
+    diag_kv("play0", s_pstats.play0_ms);
+    diag_kv("play1", play1);
+    diag_kv("pdelta", pdelta);
+    diag_kv("pstate", (uint32_t)s_player.state);
+    diag_kv("qms", (uint32_t)(ao ? ao->queued_ms() : 0));
+    diag_kv("codec", (uint32_t)s_player.audio_is_flac);
+    diag_kv("textlen", (uint32_t)gf_str_len(s_search_input));
+    diag_kv("text", (uint32_t)text_ok);
+    diag_kv("ok", (uint32_t)ok);
+    diag_end();
+    if (nine) { s_perf.nine_ok = ok; s_perf.nine_text_ok = text_ok; }
+    else { s_perf.p26_ok = ok; s_perf.p26_text_ok = text_ok; }
+}
+
+static void perf_issue_key(void)
+{
+    int per = s_perf.round_taps;
+    int idx = s_perf.key_i % per;
+    if (s_perf.phase == 0) selftest_tap(k_perf9_keys[idx][0], k_perf9_keys[idx][1]);
+    else selftest_tap(k_perf26_keys[idx][0], k_perf26_keys[idx][1]);
+    s_perf.key_i++;
+}
+
+static void imeperf_tick(uint32_t now)
+{
+    switch (s_test.step) {
+        case 0: /* home feed ready, then open settings to exercise the new switch */
+            if (selftest_feed_ready(FEED_REC) || now - s_perf.state_t0 > 30000u) {
+                selftest_tap(219, 25);
+                perf_goto(1, 500, now);
+            }
+            break;
+        case 1: {
+            int start_off = s_zh9 == 0 &&
+                            (!s_ime_ready || ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_26);
+            s_perf.setting_ok = start_off;
+            if (s_view != V_THEMES || !start_off) s_test.fails++;
+            /* Scroll to the 通用/输入法设置 card so the switch is visible and the
+             * tap below is a real on-screen coordinate. */
+            s_themes_scroll = 320;
+            settings_clamp_scroll();
+            diag_begin("IME_PERF_SETTING"); diag_ks("stage", "initial");
+            diag_kv("nine", (uint32_t)s_zh9); diag_kv("view", (uint32_t)s_view);
+            if (s_ime_ready) diag_kv("layout", (uint32_t)ime_ui_zh_layout(&s_ime));
+            diag_kv("ok", (uint32_t)start_off); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("imeperf_01_settings_off");
+            selftest_tap(120, 643 - s_themes_scroll); /* new "输入法设置" row */
+            perf_goto(2, 500, now);
+            break;
+        }
+        case 2: {
+            int on_ok = s_zh9 == 1 &&
+                        (!s_ime_ready || ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_9);
+            if (!on_ok) { s_perf.setting_ok = 0; s_test.fails++; }
+            diag_begin("IME_PERF_SETTING"); diag_ks("stage", "nine_on");
+            diag_kv("nine", (uint32_t)s_zh9); diag_kv("view", (uint32_t)s_view);
+            if (s_ime_ready) diag_kv("layout", (uint32_t)ime_ui_zh_layout(&s_ime));
+            diag_kv("ok", (uint32_t)on_ok); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("imeperf_02_settings_on");
+            selftest_tap(26, 24);           /* back home */
+            perf_goto(3, 500, now);
+            break;
+        }
+        case 3: /* forum -> ASMR channel */
+            if (s_view != V_HOME) s_test.fails++;
+            selftest_tap(148, 68);
+            perf_goto(4, 450, now);
+            break;
+        case 4:
+            selftest_tap(196, 124);
+            perf_goto(5, 100, now);
+            break;
+        case 5:
+            if (selftest_feed_ready(FEED_CAT) && s_view == V_CHANNEL) {
+                selftest_tap(120, 220);
+                perf_goto(6, 100, now);
+            } else if (now - s_perf.state_t0 > 35000u) {
+                diag_begin("IME_PERF_FAIL"); diag_kv("stage", 5);
+                diag_kv("view", (uint32_t)s_view);
+                diag_kv("count", (uint32_t)s_feeds[FEED_CAT].count); diag_end();
+                s_test.fails++; s_perf.setting_ok = 0;
+                perf_goto(18, 300, now);
+            }
+            break;
+        case 6:
+            if (s_player.state == PS_PLAYING && player_elapsed_ms() >= 1000u) {
+                diag_begin("IME_PERF_PLAY"); diag_ks("bvid", s_player.item.bvid);
+                diag_kv("codec", (uint32_t)s_player.audio_is_flac);
+                diag_kv("bw", (uint32_t)s_player.audio_sel_bw);
+                diag_kv("elapsed", player_elapsed_ms()); diag_end();
+                selftest_tap(26, 24);       /* player -> channel */
+                perf_goto(7, 650, now);
+            } else if (now - s_perf.state_t0 > 60000u) {
+                diag_begin("IME_PERF_FAIL"); diag_kv("stage", 6);
+                diag_kv("pstate", (uint32_t)s_player.state);
+                diag_kv("elapsed", player_elapsed_ms()); diag_end();
+                s_test.fails++; s_perf.setting_ok = 0;
+                perf_goto(18, 300, now);
+            }
+            break;
+        case 7:
+            if (s_view != V_CHANNEL) s_test.fails++;
+            selftest_tap(26, 24);           /* channel -> home */
+            perf_goto(8, 600, now);
+            break;
+        case 8:
+            if (s_view != V_HOME) s_test.fails++;
+            selftest_tap(150, 25);          /* open search while audio keeps playing */
+            perf_goto(9, 500, now);
+            break;
+        case 9: { /* nine-key typing starts */
+            int ready = s_view == V_SEARCH && s_search_editing && s_zh9 == 1 &&
+                        s_player.state == PS_PLAYING &&
+                        (!s_ime_ready || ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_9);
+            diag_begin("IME_PERF_BEGIN"); diag_ks("mode", "9");
+            diag_kv("ready", (uint32_t)ready);
+            diag_kv("pstate", (uint32_t)s_player.state);
+            diag_kv("elapsed", player_elapsed_ms()); diag_end();
+            if (!ready) s_test.fails++;
+            s_perf.phase = 0; s_perf.round_taps = 4; s_perf.rounds = 10;
+            s_perf.total_taps = s_perf.round_taps * s_perf.rounds;
+            s_perf.key_i = 0;
+            s_perf_host_keys = 0;
+            perf_stats_begin(now);
+            perf_issue_key();
+            perf_goto(10, 0, now);
+            break;
+        }
+        case 10: /* 10 x (484 + first candidate) while playing */
+            if (s_perf.key_i < s_perf.total_taps) {
+                perf_issue_key();
+                break;
+            }
+            perf_report("nine", 1);
+            test_shot("imeperf_04_nine_playing");
+            selftest_tap(26, 24);           /* close search -> home */
+            perf_goto(11, 500, now);
+            break;
+        case 11:
+            if (s_view != V_HOME) s_test.fails++;
+            selftest_tap(219, 25);
+            perf_goto(12, 500, now);
+            break;
+        case 12:
+            s_themes_scroll = 320;
+            settings_clamp_scroll();
+            s_force_redraw = 1;
+            selftest_tap(120, 643 - s_themes_scroll); /* turn nine-key off -> 26-key */
+            perf_goto(13, 500, now);
+            break;
+        case 13: {
+            int off_ok = s_zh9 == 0 &&
+                         (!s_ime_ready || ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_26);
+            if (!off_ok) { s_perf.setting_ok = 0; s_test.fails++; }
+            diag_begin("IME_PERF_SETTING"); diag_ks("stage", "p26_off");
+            diag_kv("nine", (uint32_t)s_zh9); diag_kv("view", (uint32_t)s_view);
+            if (s_ime_ready) diag_kv("layout", (uint32_t)ime_ui_zh_layout(&s_ime));
+            diag_kv("ok", (uint32_t)off_ok); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("imeperf_07_settings_26");
+            selftest_tap(26, 24);
+            perf_goto(14, 500, now);
+            break;
+        }
+        case 14:
+            if (s_view != V_HOME) s_test.fails++;
+            selftest_tap(150, 25);
+            perf_goto(15, 500, now);
+            break;
+        case 15: { /* 26-key typing starts */
+            int ready = s_view == V_SEARCH && s_search_editing && s_zh9 == 0 &&
+                        s_player.state == PS_PLAYING &&
+                        (!s_ime_ready || ime_ui_zh_layout(&s_ime) == IME_ZH_LAYOUT_26);
+            diag_begin("IME_PERF_BEGIN"); diag_ks("mode", "26");
+            diag_kv("ready", (uint32_t)ready);
+            diag_kv("pstate", (uint32_t)s_player.state);
+            diag_kv("elapsed", player_elapsed_ms()); diag_end();
+            if (!ready) s_test.fails++;
+            s_perf.phase = 1; s_perf.round_taps = 6; s_perf.rounds = 8;
+            s_perf.total_taps = s_perf.round_taps * s_perf.rounds;
+            s_perf.key_i = 0;
+            s_perf_host_keys = 0;
+            perf_stats_begin(now);
+            perf_issue_key();
+            perf_goto(16, 0, now);
+            break;
+        }
+        case 16: /* 8 x (nihao + first candidate) while playing */
+            if (s_perf.key_i < s_perf.total_taps) {
+                perf_issue_key();
+                break;
+            }
+            perf_report("p26", 0);
+            test_shot("imeperf_06_26_playing");
+            perf_goto(17, 400, now);
+            break;
+        case 17:
+            s_perf.ok = s_perf.setting_ok && s_perf.nine_ok && s_perf.p26_ok &&
+                        s_perf.nine_text_ok && s_perf.p26_text_ok;
+            diag_begin("IME_PERF_DONE");
+            diag_kv("ok", (uint32_t)s_perf.ok);
+            diag_kv("setting", (uint32_t)s_perf.setting_ok);
+            diag_kv("nine", (uint32_t)s_perf.nine_ok);
+            diag_kv("p26", (uint32_t)s_perf.p26_ok);
+            diag_kv("fails", (uint32_t)s_test.fails);
+            diag_kv("nine_final", (uint32_t)s_zh9);
+            diag_kv("pstate", (uint32_t)s_player.state);
+            diag_kv("elapsed", player_elapsed_ms()); diag_end();
+            hb_fs_remove(PERF_MARKER);
+            player_stop();
+            s_player.active = 0;
+            perf_goto(18, 2500, now);
+            break;
+        case 18:
+            board_watchdog_reset();
+            break;
+        default:
+            s_test.step = -1;
+            break;
+    }
+}
+
 static void selftest_tick(uint32_t now, int *x, int *y, int *down)
 {
     if (!s_selftest_active || s_test.step < 0) return;
     {
-        uint32_t limit = s_test.tail_mode ? 240000u : 360000u;
-        int last = s_test.tail_mode ? 42 : 74;
+        uint32_t limit = s_test.perf_mode ? 180000u : (s_test.tail_mode ? 240000u : 360000u);
+        int last = s_test.perf_mode ? 18 : (s_test.tail_mode ? 42 : 74);
         if (s_test.started && s_test.start_ms && now - s_test.start_ms > limit && s_test.step < last) {
             diag_begin("SELFTEST_TIMEOUT"); diag_kv("step", (uint32_t)s_test.step); diag_kv("fails", (uint32_t)s_test.fails);
-            diag_kv("tail", (uint32_t)s_test.tail_mode); diag_end();
+            diag_kv("tail", (uint32_t)s_test.tail_mode);
+            diag_kv("perf", (uint32_t)s_test.perf_mode); diag_end();
             hb_fs_remove(TEST_MARKER);
             hb_fs_remove(TEST2_MARKER);
+            hb_fs_remove(PERF_MARKER);
             board_watchdog_reset();
         }
     }
@@ -9864,6 +10426,13 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
         return;
     }
     if (s_test.tap_phase == 2) {
+        /* BiliMusic's keyboard acts on release.  The latency sample therefore
+         * starts here, spans the IME event, polling and the resulting paint,
+         * and ends when the framebuffer is ready for presentation. */
+        if (s_pstats.measuring) {
+            s_pstats.key_pending = 1;
+            s_pstats.key_down_ms = now;
+        }
         *x = s_test.tap_x; *y = s_test.tap_y; *down = 0;
         s_test.tap_phase = 0;
         s_test.wait_until = now + 160;
@@ -9873,8 +10442,14 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
 
     if (s_test.step != s_test.last_logged_step) {
         s_test.last_logged_step = s_test.step;
-        diag_begin(s_test.tail_mode ? "T2_STEP" : "STEP"); diag_kv("step", (uint32_t)s_test.step);
+        diag_begin(s_test.perf_mode ? "IP_STEP" : (s_test.tail_mode ? "T2_STEP" : "STEP"));
+        diag_kv("step", (uint32_t)s_test.step);
         diag_kv("view", (uint32_t)s_view); diag_end();
+    }
+
+    if (s_test.perf_mode) {
+        imeperf_tick(now);
+        return;
     }
 
     if (s_test.tail_mode) {
@@ -9896,7 +10471,7 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
                 s_test.step = 2; s_test.wait_until = now + 480u;
                 break;
             case 2:
-                selftest_tap(37, 157);          /* quick chip: ASMR */
+                selftest_tap(37, ime_is_zh() ? 139 : 157); /* quick chip: ASMR */
                 s_test.step = 3; s_test.wait_kind = 0;
                 break;
             case 3:
@@ -10292,19 +10867,24 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
             s_test.step = 12; s_test.wait_until = now + 450u;
             break;
         case 12:
-            selftest_tap(26, 341);           /* a */
+            if (!s_ime_ready || ime_ui_mode(&s_ime) != IME_MODE_EN) {
+                selftest_tap(26, 409);       /* circular language switch */
+                s_test.wait_until = now + 360u;
+                break;
+            }
+            selftest_tap(28, 320);           /* a: iOS row2 col0 */
             s_test.step = 13; s_test.wait_until = now + 200u;
             break;
         case 13:
-            selftest_tap(49, 341);           /* s */
+            selftest_tap(51, 320);           /* s: iOS row2 col1 */
             s_test.step = 14; s_test.wait_until = now + 200u;
             break;
         case 14:
-            selftest_tap(175, 377);          /* m */
+            selftest_tap(188, 362);          /* m: iOS row3 col6 */
             s_test.step = 15; s_test.wait_until = now + 200u;
             break;
         case 15:
-            selftest_tap(84, 305);           /* r */
+            selftest_tap(85, 278);           /* r: iOS row1 col3 */
             s_test.step = 16; s_test.wait_until = now + 250u;
             break;
         case 16:
@@ -10317,7 +10897,7 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
             s_test.step = 17; s_test.wait_until = now + 500u;
             break;
         case 17:
-            selftest_tap(208, 413);          /* 搜索 */
+            selftest_tap(204, 404);          /* blue return / 搜索 */
             s_test.step = 18; s_test.wait_kind = 0;
             break;
         case 18:
@@ -10795,20 +11375,23 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
     }
 }
 
-static void selftest_start(int tail)
+static void selftest_start(int mode)
 {
     memset(&s_test, 0, sizeof s_test);
     s_selftest_active = 1;
     s_selftest_done = 0;
     s_test.started = 1;
-    s_test.tail_mode = tail ? 1 : 0;
+    s_test.tail_mode = mode == 1 ? 1 : 0;
+    s_test.perf_mode = mode == 2 ? 1 : 0;
     s_test.last_logged_step = -1;
     s_test.start_ms = hb_time_uptime_ms();
     s_test.wait_until = hb_time_uptime_ms() + 800u;
+    s_perf.state_t0 = s_test.start_ms;
     os_idle_poke();
     s_wake_poke_ms = hb_time_uptime_ms();
     diag_begin("SELFTEST_START"); diag_kv("theme", (uint32_t)s_theme); diag_kv("night", (uint32_t)s_night);
-    diag_kv("tail", (uint32_t)s_test.tail_mode); diag_kv("batt_mv", hb_battery_voltage_mv());
+    diag_kv("tail", (uint32_t)s_test.tail_mode); diag_kv("perf", (uint32_t)s_test.perf_mode);
+    diag_kv("batt_mv", hb_battery_voltage_mv());
     diag_kv("charging", (uint32_t)hb_battery_is_charging()); diag_end();
 }
 
@@ -11499,6 +12082,8 @@ void hb_raw_init(int w, int h)
     s_prev_down = 0; s_drag_mode = 0; s_moved = 0; s_move_vel = 0;
     s_selftest_active = 0; s_selftest_done = 0;
     s_search_editing = 0; s_search_input[0] = 0; s_search_query[0] = 0; s_ncands = 0;
+    s_ime_ready = 0;
+    memset(&s_ime, 0, sizeof s_ime);
     s_ncomments = 0; s_comment_req = 0; s_comment_loading = 0; s_comment_loaded = 0;
     s_comment_scroll = 0; s_comment_err[0] = 0;
     s_comment_notice[0] = 0; s_comment_notice_until = 0;
@@ -11548,7 +12133,10 @@ void hb_raw_init(int w, int h)
         if (s_logged_in) wbi_prepare();
     }
 
-    if (hb_fs_exists(TEST2_MARKER)) {
+    if (hb_fs_exists(PERF_MARKER)) {
+        /* Dedicated audio-playing input latency probe. */
+        selftest_start(2);
+    } else if (hb_fs_exists(TEST2_MARKER)) {
         /* Short focused run: ASMR partition + long-video seek + search back + themes. */
         selftest_start(1);
     } else if (hb_fs_exists(TEST_MARKER)) {
@@ -11572,8 +12160,11 @@ void hb_raw_init(int w, int h)
 void hb_raw_frame(const hb_spoint_t *touch)
 {
     uint32_t now = hb_time_uptime_ms();
+    uint32_t frame_t0 = now;
+    int perf_on = s_pstats.measuring;
     s_ui_frame_ms = now;
     player_lock();
+    if (perf_on) perf_frame_begin(frame_t0);
     if (s_comment_notice[0] && (int32_t)(s_comment_notice_until - now) <= 0) {
         s_comment_notice[0] = 0;
         s_force_redraw = 1;
@@ -11592,7 +12183,13 @@ void hb_raw_frame(const hb_spoint_t *touch)
     if (s_selftest_active) selftest_tick(now, &x, &y, &down);
 
     handle_pointer(x, y, down, now);
+    int editing_search = (s_view == V_SEARCH && s_search_editing);
+    /* A raw press only records the gesture; the search IME acts on release.
+     * Avoid a full-screen paint on every finger-down frame. */
+    if (editing_search && down) s_force_redraw = 0;
+    int edit_redraw = editing_search ? s_force_redraw : 0;
 
+    uint32_t work_t0 = hb_time_uptime_ms();
     if (s_net) {
         net_poll_status(now);
         poll_feeds(now);
@@ -11621,11 +12218,21 @@ void hb_raw_frame(const hb_spoint_t *touch)
     pump_player(now);
 
     home_scroll_tick(now);
+    if (perf_on) {
+        uint32_t pms = hb_time_uptime_ms() - work_t0;
+        s_pstats.poll_sum_ms += pms;
+        if (pms > s_pstats.poll_max_ms) s_pstats.poll_max_ms = pms;
+    }
 
     /* Redraw policy: on events, on scroll, and at a calm cadence while something
      * is animating (loading spinner, playback progress, cover fetch). */
     int animating = 0;
-    if (s_player.active) animating = 1;
+    /* Search/comment editing has no playback indicator and redraws on input
+     * itself.  Letting the 160 ms playback heartbeat repaint the whole keyboard
+     * there wastes tens of milliseconds per frame and makes typing sluggish. */
+    if (s_player.active && !((s_view == V_SEARCH && s_search_editing) ||
+                             s_view == V_COMMENT_EDIT))
+        animating = 1;
     {
         int af = active_feed();
         if (af >= 0 && (s_feeds[af].loading || s_feeds[af].count == 0 || s_feeds[af].vel != 0)) animating = 1;
@@ -11633,18 +12240,40 @@ void hb_raw_frame(const hb_spoint_t *touch)
     if (s_view == V_LOGIN && (s_qr_state == QR_LOADING || s_qr_state == QR_WAIT || s_qr_state == QR_SCANNED)) animating = 1;
     if (s_cov_kind != CK_NONE) animating = 1;
     if (s_view == V_USER) animating = 1;
-    if (s_view == V_COMMENT_EDIT) animating = 1;
     if (s_view == V_LOGIN && s_logged_in) animating = 1;
     if (s_cache.active) animating = 1;
     if (s_prof_msg[0] && (int32_t)(s_prof_msg_until - now) > 0) animating = 1;
     if (s_comment_notice[0] && (int32_t)(s_comment_notice_until - now) > 0) animating = 1;
     uint32_t redraw_gap = (s_view == V_PLAYER && s_player_title_scrolling) ? 80u : 160u;
     if (animating && now - s_last_paint_ms >= redraw_gap) s_force_redraw = 1;
+    /* Nothing outside the input path is visible while editing a search query:
+     * feed/cover downloads keep running, but their paint requests must not
+     * repaint the keyboard behind the user's typing. */
+    if (editing_search) s_force_redraw = edit_redraw;
+    uint32_t draw_t0 = hb_time_uptime_ms();
+    int did_draw = 0;
+    int partial_draw = 0;
     if (s_force_redraw) {
-        draw_current(rn_fb(), now);
+        if (s_view == V_SEARCH && s_search_editing && s_search_key_partial) {
+            draw_search_key_update(rn_fb(), now);
+            partial_draw = 1;
+        } else {
+            draw_current(rn_fb(), now);
+        }
+        did_draw = 1;
         s_force_redraw = 0;
+        s_search_key_partial = 0;
         s_last_paint_ms = now;
     }
+    if (perf_on && did_draw) {
+        uint32_t dms = hb_time_uptime_ms() - draw_t0;
+        s_pstats.draw_n++;
+        if (partial_draw) s_pstats.partial_n++;
+        else s_pstats.full_n++;
+        s_pstats.draw_sum_ms += dms;
+        if (dms > s_pstats.draw_max_ms) s_pstats.draw_max_ms = dms;
+    }
+    if (perf_on) perf_frame_end(frame_t0);
     (void)s_prev_online;
     (void)s_cover_deferred_ms;
     player_unlock();

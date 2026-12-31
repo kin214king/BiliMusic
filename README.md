@@ -4,6 +4,8 @@
 
 它用纯 C 写成，直接绘制 240×432 的 RAW 画面（不使用 LVGL），通过 NanoNET 请求 B 站接口，在设备上实时解码 B 站 DASH 音频轨（HE-AAC 与 Hi-Res FLAC），再交给系统音频链播放。界面文字使用 iPod 原生字体引擎，中文输入使用设备上的拼音词典（`/Data/Dict/dict.txt`）。
 
+当前版本：**v0.3.1（构建 108）**。更新内容见 [v0.3.1 Release](https://github.com/kin214king/BiliMusic/releases/tag/v0.3.1)，输入法说明与实测数据见 [IME.md](IME.md)。
+
 > 这是一个非官方项目，与哔哩哔哩 / Bilibili 没有任何关联。接口来自网页端，随时可能变化。
 
 > **安装风险与免责声明**
@@ -15,7 +17,8 @@
 ## 功能
 
 - **首页**：推荐、热门、分区、收藏四个标签；封面图下载与本地缓存；列表加载更多。
-- **搜索**：支持中文、拼音、英文关键词。末尾连续拼音会查询设备词典并给出候选，支持整词拼音（例如 `fangshi` → 方式）和连续组词；候选为 4×4 网格、每页 16 个，可上页/下页翻页（`shi` 的 38 个候选都能选到“式”）。
+- **中文输入法（九键 / 26 键全拼）**：搜索和评论编辑统一使用新版 iOS 风格键盘；旧四行 QWERTY 和“新版输入法”开关已移除。**设置 → 通用 → 输入法设置** 是唯一的中文布局开关，默认关闭：**关闭时中文只有 26 键全拼，开启后中文只有九键拼音**，两者互斥。九键采用九宫格、拼音选项栏和每页 5 个的候选栏，支持 `选拼音`、`分隔`、`选定`、`确认`、候选翻页和数字/符号页；26 键采用 10/9/7 字母行、单行 5 个候选（下箭头翻页）、Shift、123/更多符号页、地球键、空格和蓝色回车。左下角地球键使用圆角键帽和抗锯齿地球图标，用于切换中英文；`ABC` 键也可切换。英文键盘同样按 iOS 参考图重做，小写字母仍沿用旧拼音候选逻辑。搜索框里输入拼音时的下划线跟随当前主题强调色。模块可复用，并附带独立演示 App **IME Lab**；操作与集成方式见 [IME.md](IME.md)。
+- **搜索**：支持中文、拼音、英文关键词。中文模式按“输入法设置”使用 26 键（默认）或九键；英文模式保留原有小写字母逻辑与末尾连续拼音的 4×4 候选网格（每页 16 个，可上页/下页，`shi` 的 38 个候选都能选到“式”）。
 - **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 专用读取线程用一条持久的 HTTP/HTTPS 长连接连续读取（默认优先普通 HTTP，失败自动回退 HTTPS；128 KB 环形缓冲）→ AAC（Helix 定点 HE-AAC）或 Hi-Res FLAC（内置 `flacdec`，24-bit 输入降为 16-bit 输出）解码 → 系统 SFX 音频队列。支持无损音质（FLAC/Hi-Res）；无损开播前会测速 1.5 秒，网络无法维持码率时可按设置“自动切换 AAC”（默认开启，并提示“网速不足，已切换 AAC”；关闭后保持 FLAC，可能卡顿）。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。播放页顶栏为返回/下载/评论，点赞、投币、收藏在标题行并排；标题过长时自动横向滚动；下载、点赞、投币可在设置中分别设置显示开关。
 - **播放页与设置**：播放页左下角显示系统时钟（与电量同字号）、右下角显示电量，底部状态点可独立显示；进度条下方的当前/剩余时间保留。播放键、上一首、下一首可整体上移；设置页支持上下滚动，包含外观主题、通用、播放器显示开关、无损/自动切换 AAC、音频缓存与缓存上限。
 - **缓存与缓存管理**：播放页下载箭头可把当前音轨缓存到 `/Data/BiliMusic/cache`；账号页“我的 → 我的缓存”显示已缓存列表与“正在缓存”任务卡，可进入进度页查看百分比、已缓存大小、状态并取消任务；管理模式下可逐条删除缓存（音频、元数据与镜像封面）。缓存上限可在设置中调整。
@@ -30,14 +33,15 @@
 
 - **只播放声音，不显示视频画面**。iPod nano 7 的硬件视频解码尚未接入本应用。
 - 投币的 15 秒延迟/取消逻辑已经实现，但真实向 B 站提交投币的流程尚未在真机上完整验证；实际投币会消耗硬币，请自行确认后再使用。
-- 评论编辑页的拼音候选仍是 5 个（搜索页已经改为分页候选）。
+- 英文模式下，评论编辑页的旧拼音候选仍是 5 个；搜索页英文候选仍为 4×4 网格。
+- **输入法限制**：中文九键为离线词典词条 + 有限的 T9 前缀预测，26 键为词典全拼精确/前缀匹配；两者都没有 RIME/整句语言模型、模糊拼音、简拼、用户词频学习、长按/快划手势、表情面板或语音输入；输入法键帽使用固定深色 iOS 风格，不随主题切换。它是 App 内嵌键盘，不是系统级 IME，其他 App 需要集成 `ime_core`/`ime_ui` 模块。
 - 评论编辑与发送、回复的界面和流程已经实现，但设备端的完整验证还不充分；公开发送前请自行确认内容。
 - B 站接口为网页端非官方接口，可能触发风控（如 `-352`、`-412`）或随官方调整而失效。请使用自己的账号，并遵守哔哩哔哩的用户协议。
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件、**NanoNET 服务**与 **BT PAN** 设置 App（NanoNET 提供，用于蓝牙 PAN 网络共享上网），以及可用的移动网络连接。
 - **无损网络要求**：FLAC/Hi-Res 需要约其 `bandwidth/8` 的持续吞吐（本应用示例曲目约 159 KB/s）；iPod 的蓝牙 PAN 链路在实测中约 30 KB/s，因此默认开启“自动切换 AAC”时会在开播测速后自动回退 AAC。关闭该开关可强制播放 FLAC，但会持续卡顿；无损完整缓存后本地播放可避免网络问题（下载仍受当前网速限制）。测速只发生在正常开播前，播放中网络变差或拖动后不会中途自动降级。
 
-当前源码对应构建 86（`BiliMusic.nanoapp`，**263,380 B** 的可执行文件，2026-12-31），带自定义 identity `hb.bilimusic`；图标由 Bilibili 国际版修改而成（透明底，可见区域与 BT PAN 图标对齐）。`dist/` 中的 app.hbapp SHA-256 为 `DC79FA293990F937A895C09543E4D0D4A20D1A17E723DF88666C589F7F80DE46`。
+当前源码对应 **v0.3.1 / 构建 108**（`BiliMusic.nanoapp`，**290,044 B** 的可执行文件，2027-01-01），带自定义 identity `hb.bilimusic`；图标由 Bilibili 国际版修改而成（透明底，可见区域 88×88，位于 112×112 画布的 (12,6)）。`dist/` 中的 app.hbapp SHA-256 为 `8778D3C026E003845E7D8FD9691ECD99A66B5F8971839613EAAE9B529AED6B52`。独立演示 App `imepad/dist/IME Lab.nanoapp`（构建 15）的 app.hbapp SHA-256 为 `31B5A9D4B42BF54D5D488C888F96352528FD9DDF3FB45EE8BCE041B3018B4E29`。
 
 ## 安装
 
@@ -63,22 +67,23 @@
 ### Linux / macOS
 
 1. 克隆 NanoApps：`git clone https://github.com/nfzerox/NanoApps`
-2. 把本仓库的 `biliaac/` 整个复制到 `NanoApps/apps/biliaac/`。
-3. 按 NanoApps 的文档构建，例如 `./start build biliaac`（首次会准备工具链和依赖），再用 `./start install biliaac` 或 `./start package biliaac` 安装/打包。
+2. 把本仓库的 `biliaac/` 和 `imepad/` 整个复制到 `NanoApps/apps/`。
+3. 按 NanoApps 的文档构建，例如 `./start build biliaac`、`./start build imepad`（首次会准备工具链和依赖），再用 `./start install biliaac` / `./start install imepad` 安装，或用 `./start package ...` 打包。
 
 ### Windows
 
 本仓库附带 `tools/build_app_windows.py`（NanoApps `sdk/hb_app.mk` 的 Windows 移植版，无需 bash/make）：
 
-1. 把 `biliaac/` 复制到 `NanoApps/apps/biliaac/`。
+1. 把 `biliaac/` 和 `imepad/` 复制到 `NanoApps/apps/`（演示 App 通过 `../biliaac/ime_*.c` 直接复用输入法模块）。
 2. 把 Arm GNU Toolchain 的 `bin` 目录加入 `PATH`，并准备可用的 Python 3。
 3. 运行：
 
    ```powershell
    python tools\build_app_windows.py <NanoApps路径>\apps\biliaac
+   python tools\build_app_windows.py <NanoApps路径>\apps\imepad
    ```
 
-   产物在 `apps/biliaac/build/biliaac.hbapp`。脚本会调用 NanoApps 自带的 `tools/mkrelocapp.py` 生成可重定位的 `.hbapp`。安装包可用 NanoApps 的 `tools/package_app.py` 或 `./start package biliaac` 生成。
+   产物分别在 `apps/biliaac/build/biliaac.hbapp` 和 `apps/imepad/build/imepad.hbapp`。脚本会调用 NanoApps 自带的 `tools/mkrelocapp.py` 生成可重定位的 `.hbapp`。安装包可用 NanoApps 的 `tools/package_app.py` 或 `./start package ...` 生成。
 
 `dist/` 里的包是已打包成品，可直接安装；自行标准打包得到的 identity 可能与 `dist/` 里的 `hb.bilimusic` 不同，但功能相同。
 
@@ -91,12 +96,18 @@ biliaac/                 应用源码（复制到 NanoApps/apps/biliaac 下构�
   nanonet_client.c       NanoNET 请求封装
   aacdec.c / sbr*.c ...  Helix 定点 HE-AAC 解码器（RealNetworks，见许可证）
   flacdec.c / flacdec.h  小型 FLAC 帧解码器（MIT，Copyright (c) 2026 Sini；适配 DASH 样本）
+  ime_core.c / ime_core.h 可复用九键拼音与 26 键全拼引擎（T9、锁定、选拼音、分隔、候选、全拼匹配）
+  ime_ui.c / ime_ui.h     可复用 240×432 中文九键 / 26 键全拼与 iOS 风格英文键盘
+  ime_syllables.h        从设备词典单字条目生成的拼音音节表
   qrgen.c                QR Code 生成器（Project Nayuki，MIT）
   bili_wbi.h / bili_md5.h  WBI 签名与 MD5
   utils/                 Helix 解码器头文件
 assets/icon.png          112×112 应用图标（透明底，可见区域 88×88）
 assets/icon_source.png   图标由 Bilibili 国际版修改而来的 1254×1254 源图（黑底，已去底处理）
 dist/BiliMusic.nanoapp/  预构建、可直接安装的包（app.hbapp / manifest.napp / icon.bin）
+imepad/                  输入法演示 App：imepad.c / Makefile / Info.plist / icon_source.png / icon.png
+imepad/dist/IME Lab.nanoapp/ 预构建的独立输入法演示包
+IME.md                   输入法设置、九键 / 26 键操作、模块 API、性能测试与限制
 tools/build_app_windows.py  Windows 下的单应用构建脚本
 LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 ```
@@ -124,4 +135,5 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。
 - RealNetworks / Helix Community —— 定点 HE-AAC 解码器。
 - [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library) —— 二维码生成库。
+- **DeepKey**（[CopyDeep/deepkey](https://github.com/CopyDeep/deepkey)，GPL-3.0）——九键输入法中“选拼音循环、音节锁定、分隔、候选前缀收窄、退格回退”的交互思路参考了其公开实现与测试用例；本项目没有复制其 Kotlin/Android 代码、RIME 动态库或 GPL 词库，输入法引擎与界面为独立的 C 实现，词库读取设备已有的 `/Data/Dict/dict.txt`。
 - **Deepseek-一只爱吃大白饭的鱼** —— 本项目的代码编写、界面与图标调整、功能调试和文档整理，由作者 kin214king 与 Deepseek-一只爱吃大白饭的鱼协作完成；感谢 Deepseek-一只爱吃大白饭的鱼在本项目中提供的帮助。
