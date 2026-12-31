@@ -35,6 +35,8 @@
 
 ## 安装
 
+完整的安装与排错教程见 **[INSTALL.md](INSTALL.md)**，包括 NanoApps 固件、NanoNET/BT PAN 配置、首次登录、更新卸载和常见问题。
+
 1. 确保 iPod 已经安装 [NanoApps](https://github.com/nfzerox/NanoApps) 并可以运行其他自制 App；同时安装 [NanoNET](https://github.com/NGF-ME/NanoNET) 提供的 **NanoNET 服务**与 **BT PAN** 设置 App（BiliMusic 通过它们连接 B 站，属于运行时依赖）。首次使用先在手机上打开蓝牙网络共享，在 iPod 上打开 BT PAN，点 Scan 配对手机，显示 Online 即连接成功。
 2. 将本仓库的 `dist/BiliMusic.nanoapp` 文件夹（或 Release 中 zip 解压出来的同名文件夹）复制到 iPod 的 `Apps/` 目录下，最终结构为：
 
