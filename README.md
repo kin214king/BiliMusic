@@ -2,7 +2,7 @@
 
 在 **iPod nano 7（第七代）** 的 [NanoApps](https://github.com/nfzerox/NanoApps) 固件上运行的第三方哔哩哔哩客户端。
 
-它用纯 C 写成，直接绘制 240×432 的 RAW 画面（不使用 LVGL），通过 NanoNET 请求 B 站接口，在设备上实时解码 B 站 DASH 音频轨（HE-AAC），再交给系统音频链播放。界面文字使用 iPod 原生字体引擎，中文输入使用设备上的拼音词典（`/Data/Dict/dict.txt`）。
+它用纯 C 写成，直接绘制 240×432 的 RAW 画面（不使用 LVGL），通过 NanoNET 请求 B 站接口，在设备上实时解码 B 站 DASH 音频轨（HE-AAC 与 Hi-Res FLAC），再交给系统音频链播放。界面文字使用 iPod 原生字体引擎，中文输入使用设备上的拼音词典（`/Data/Dict/dict.txt`）。
 
 > 这是一个非官方项目，与哔哩哔哩 / Bilibili 没有任何关联。接口来自网页端，随时可能变化。
 
@@ -10,11 +10,14 @@
 
 - **首页**：推荐、热门、分区、收藏四个标签；封面图下载与本地缓存；列表加载更多。
 - **搜索**：支持中文、拼音、英文关键词。末尾连续拼音会查询设备词典并给出候选，支持整词拼音（例如 `fangshi` → 方式）和连续组词；候选为 4×4 网格、每页 16 个，可上页/下页翻页（`shi` 的 38 个候选都能选到“式”）。
-- **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 96 KB Range 流式下载 → Helix 定点 HE-AAC 解码 → 系统 SFX 音频队列。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。播放页评论按钮在右上角，点赞、投币、收藏在标题行并排；标题过长时自动横向滚动。
+- **播放**：点击视频播放其**音频**。流程为 `playurl` → DASH 音频 `sidx` 分片 → 专用读取线程用一条持久的 HTTP/HTTPS 长连接连续读取（默认优先普通 HTTP，失败自动回退 HTTPS；128 KB 环形缓冲）→ AAC（Helix 定点 HE-AAC）或 Hi-Res FLAC（内置 `flacdec`，24-bit 输入降为 16-bit 输出）解码 → 系统 SFX 音频队列。支持无损音质（FLAC/Hi-Res）；无损开播前会测速 1.5 秒，网络无法维持码率时可按设置“自动切换 AAC”（默认开启，并提示“网速不足，已切换 AAC”；关闭后保持 FLAC，可能卡顿）。支持暂停/继续、进度拖动跳转、上一条/下一条、迷你播放条。播放页顶栏为返回/下载/评论，点赞、投币、收藏在标题行并排；标题过长时自动横向滚动；下载、点赞、投币可在设置中分别设置显示开关。
+- **播放页与设置**：播放页左下角显示系统时钟（与电量同字号）、右下角显示电量，底部状态点可独立显示；进度条下方的当前/剩余时间保留。播放键、上一首、下一首可整体上移；设置页支持上下滚动，包含外观主题、通用、播放器显示开关、无损/自动切换 AAC、音频缓存与缓存上限。
+- **缓存与缓存管理**：播放页下载箭头可把当前音轨缓存到 `/Data/BiliMusic/cache`；账号页“我的 → 我的缓存”显示已缓存列表与“正在缓存”任务卡，可进入进度页查看百分比、已缓存大小、状态并取消任务；管理模式下可逐条删除缓存（音频、元数据与镜像封面）。缓存上限可在设置中调整。
+- **后台播放**：播放中熄屏由专用后台音频线程继续读取/解码/供数，并通过 TPodPower 监听器阻止系统休眠；暂停/结束/退出时停止。切歌、拖动、本地播放与在线播放共用同一播放器状态机。
 - **登录**：扫码登录（内置二维码生成）；登录 Cookie 与凭据只保存在设备 `/Data/BiliMusic/auth.txt`。
 - **互动**：点赞、投币、收藏（自动创建并同步 B 站“iPod”收藏夹）、查看评论、写评论和回复（WBI 签名 + CSRF）。
   - **投币采用 15 秒延迟提交**：点击投币只进入等待状态（底部显示倒计时），15 秒内再次点击即可取消，不会向 B 站发请求。等待期间若断网、离开播放页、切歌/停止播放、退出登录、播放器报错或应用被挂起/无响应（帧心跳中断约 1.2 秒），会立即自动取消本次投币。满 15 秒且网络、登录、视频与播放状态都正常时，才真正请求投币接口；若到点时仍无法确认该视频的投币状态，也会取消而不是冒险提交。
-- **用户页**：查看 UP 主资料与投稿、关注/取消关注；“我的”页有投稿、收藏、主题与退出登录。
+- **用户页**：查看 UP 主资料与投稿、关注/取消关注；“我的”页菜单有我的主页·投稿、我的收藏、我的缓存、设置与退出登录。
 - **主题**：日间/夜间适配与多套配色主题。
 
 ## 已知限制 / 状态
@@ -26,8 +29,9 @@
 - B 站接口为网页端非官方接口，可能触发风控（如 `-352`、`-412`）或随官方调整而失效。请使用自己的账号，并遵守哔哩哔哩的用户协议。
 - `/Data/BiliMusic/auth.txt` 里是登录凭据，等同于你的登录状态，请不要分享或上传该文件。
 - 应用运行依赖 NanoApps 固件、**NanoNET 服务**与 **BT PAN** 设置 App（NanoNET 提供，用于蓝牙 PAN 网络共享上网），以及可用的移动网络连接。
+- **无损网络要求**：FLAC/Hi-Res 需要约其 `bandwidth/8` 的持续吞吐（本应用示例曲目约 159 KB/s）；iPod 的蓝牙 PAN 链路在实测中约 30 KB/s，因此默认开启“自动切换 AAC”时会在开播测速后自动回退 AAC。关闭该开关可强制播放 FLAC，但会持续卡顿；无损完整缓存后本地播放可避免网络问题（下载仍受当前网速限制）。测速只发生在正常开播前，播放中网络变差或拖动后不会中途自动降级。
 
-当前源码对应构建 48（`BiliMusic.nanoapp`，**230,716 B** 的可执行文件，2026-12-30），带自定义 identity `hb.bilimusic`；图标由 Bilibili 国际版修改而成（透明底，可见区域与 BT PAN 图标对齐）。
+当前源码对应构建 86（`BiliMusic.nanoapp`，**263,380 B** 的可执行文件，2026-12-31），带自定义 identity `hb.bilimusic`；图标由 Bilibili 国际版修改而成（透明底，可见区域与 BT PAN 图标对齐）。`dist/` 中的 app.hbapp SHA-256 为 `DC79FA293990F937A895C09543E4D0D4A20D1A17E723DF88666C589F7F80DE46`。
 
 ## 安装
 
@@ -78,6 +82,7 @@ biliaac/                 应用源码（复制到 NanoApps/apps/biliaac 下构�
   ao_sfx.c               PCM 环形队列与系统 SFX 音频输出
   nanonet_client.c       NanoNET 请求封装
   aacdec.c / sbr*.c ...  Helix 定点 HE-AAC 解码器（RealNetworks，见许可证）
+  flacdec.c / flacdec.h  小型 FLAC 帧解码器（MIT，Copyright (c) 2026 Sini；适配 DASH 样本）
   qrgen.c                QR Code 生成器（Project Nayuki，MIT）
   bili_wbi.h / bili_md5.h  WBI 签名与 MD5
   utils/                 Helix 解码器头文件
@@ -93,6 +98,7 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 - 本项目自有代码与文档：MIT License，见 [LICENSE](LICENSE)。
 - `biliaac/` 中带 RealNetworks 版权声明的 Helix HE-AAC 解码器文件：按 **RPSL-1.0 或 RCSL** 授权，原始文件头完整保留；RPSL-1.0 全文见 [LICENSES/RPSL-1.0.txt](LICENSES/RPSL-1.0.txt)。
 - `qrgen.c`：Project Nayuki 的 QR Code generator，MIT（版权声明保留在文件头）。
+- `flacdec.c` / `flacdec.h`：小型原生 FLAC 帧解码器，Copyright (c) 2026 Sini，MIT License（完整版权/许可头保留在 `flacdec.c`）。
 - 运行时依赖的 [NanoApps](https://github.com/nfzerox/NanoApps)（MIT License）不包含在本仓库中。
 - **应用图标**（`assets/icon.png`、`assets/icon_source.png`、`dist/.../icon.bin`）：图标由 Bilibili 国际版修改而成（去除黑底、透明底，并调整到与 BT PAN 图标相同的大小/位置）；相关商标与美术元素的权利归哔哩哔哩所有，不在 MIT 许可范围内。
 - **应用内**的点赞/收藏/投币图形（`biliaac/bili_icon_assets.h`）与 LV0–LV7 等级牌（`biliaac/bili_level_assets.h`）来自 B 站官方图标包 / 官方等级牌素材，相关权利归哔哩哔哩所有；本项目为非官方项目，与 B 站无关联。
@@ -104,7 +110,7 @@ LICENSES/RPSL-1.0.txt    RealNetworks Public Source License 1.0 文本
 吃水不忘挖井人。这个项目站在许多优秀开源工作的肩膀上，特别感谢：
 
 - **Folio 7 / Reader Next**（[wxhwxhwxh2002/nano7-reader](https://github.com/wxhwxhwxh2002/nano7-reader)，作者 wxhwxhwxh2002）——本项目的 RAW_SURFACE 整屏自绘架构、RetailOS 原生字体渲染方案（`rn_platform.h`）、主题 token 与四套日夜配色、界面与交互风格，大量参考并借用了 Folio 7 的实现与设计。没有 Folio 7 就没有现在这个界面。
-- **NanoNCM**（[NGF-ME/NanoNCM](https://github.com/NGF-ME/NanoNCM)，作者 NGF-ME 及贡献者）——运行在 NanoApps 上的网易云音乐客户端；本项目的客户端结构、界面与交互设计、播放和登录流程等大量参考了 NanoNCM 的实现与经验，特此致谢。
+- **NanoNCM**（[NGF-ME/NanoNCM](https://github.com/NGF-ME/NanoNCM)，作者 NGF-ME 及贡献者）——运行在 NanoApps 上的网易云音乐客户端；本项目的客户端结构、界面与交互设计、播放和登录流程，以及无损播放采用的“专用线程单条持久 HTTP 流 + 边读边解码”思路，均参考了 NanoNCM 的实现与经验，特此致谢。
 - [NanoApps](https://github.com/nfzerox/NanoApps) —— 让 iPod nano 7 可以运行自制 App 的固件与 SDK。
 - [NanoNET](https://github.com/NGF-ME/NanoNET)（NGF-ME 及贡献者）—— 本项目的**运行时依赖**：蓝牙 PAN 联网（BT PAN 设置 App）与 NanoNET HTTP 服务都由它提供；感谢 NanoNET 让 BiliMusic 能在 iPod 上访问网络。
 - [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)（SocialSisterYi 及贡献者）——公开的 B 站接口文档；本项目投币、点赞、评论等接口的参数与错误码参考了它。

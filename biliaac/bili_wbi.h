@@ -1,4 +1,4 @@
-/* Bilibili WBI signing for POST /x/v2/reply/add.
+/* Bilibili WBI signing for POST /x/v2/reply/add and GET player/playurl.
  *
  * The parameters are sorted by name, filtered like the web client, then
  * URL-encoded with encodeURIComponent semantics (space -> %20) and MD5'd with
@@ -78,6 +78,45 @@ static int bili_wbi_sign(const char *csrf, const char *aid, const char *message,
     bwbi_param(q, sizeof q, &first, "plat", "1");
     if (root && root[0]) bwbi_param(q, sizeof q, &first, "root", root);
     bwbi_param(q, sizeof q, &first, "type", "1");
+    bwbi_param(q, sizeof q, &first, "wts", ts);
+    if (strlen(q) + 40u >= sizeof q) return 0;
+    for (int i = 0; i < 32; i++) {
+        size_t l = strlen(q);
+        q[l] = mixin_key[i];
+        q[l + 1] = 0;
+    }
+    bili_md5_hex((const uint8_t *)q, (uint32_t)strlen(q), out_hex);
+    return 1;
+}
+
+/* GET /x/player/wbi/playurl.  The query parameters are emitted in
+ * lexicographic order (bvid, cid, fnval, fourk, qn, wts) before the mixin key,
+ * which is what the WBI spec signs. */
+static int bili_wbi_sign_playurl(const char *bvid, const char *cid,
+                                 const char *fnval, const char *fourk,
+                                 const char *qn, uint32_t wts,
+                                 const char *mixin_key, char out_hex[33])
+{
+    if (!bvid || !cid || !cid[0] || !fnval || !fourk || !qn ||
+        !mixin_key || strlen(mixin_key) < 32)
+        return 0;
+    char q[512];
+    q[0] = 0;
+    int first = 1;
+    char ts[16];
+    int tn = 0;
+    uint32_t v = wts;
+    char rev[16];
+    do { rev[tn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && tn < 15);
+    int n = 0;
+    while (tn > 0) ts[n++] = rev[--tn];
+    ts[n] = 0;
+
+    bwbi_param(q, sizeof q, &first, "bvid", bvid);
+    bwbi_param(q, sizeof q, &first, "cid", cid);
+    bwbi_param(q, sizeof q, &first, "fnval", fnval);
+    bwbi_param(q, sizeof q, &first, "fourk", fourk);
+    bwbi_param(q, sizeof q, &first, "qn", qn);
     bwbi_param(q, sizeof q, &first, "wts", ts);
     if (strlen(q) + 40u >= sizeof q) return 0;
     for (int i = 0; i < 32; i++) {

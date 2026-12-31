@@ -84,7 +84,8 @@ typedef enum {
     RN_FONT_LG    = 3,  /* ~15.5 px (titles, novel M) */
     RN_FONT_XL    = 4,  /* ~17.5 px (header, novel L) */
     RN_FONT_XXL   = 5,  /* ~20.0 px (novel XL) */
-    RN_FONT_COUNT = 6
+    RN_FONT_TINY  = 6,  /* ~10.1 px (compact player status line) */
+    RN_FONT_COUNT = 7
 } rn_font_size_t;
 
 typedef struct {
@@ -433,8 +434,8 @@ static rn_ntext_t s_rn_txt;
 
 /* GetFont size units: 0.1pt @ 202 DPI (~0.28 px per unit)
  * Upgraded to crisp, generous Chinese sizes: ~12.5 / 14.5 / 16.2 / 18.0 / 20.2 / 23.0 px */
-static const int k_rn_dpt[RN_FONT_COUNT]     = { 44, 52, 58, 64, 72, 82 };
-static const int k_rn_line_px[RN_FONT_COUNT] = { 15, 17, 19, 21, 24, 27 };
+static const int k_rn_dpt[RN_FONT_COUNT]     = { 44, 52, 58, 64, 72, 82, 36 };
+static const int k_rn_line_px[RN_FONT_COUNT] = { 15, 17, 19, 21, 24, 27, 13 };
 
 static inline void rn_text_init(void)
 {

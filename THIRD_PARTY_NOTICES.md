@@ -88,6 +88,15 @@ We are very grateful to these projects and their authors:
 - Source: https://www.nayuki.io/page/qr-code-generator-library
 - The full MIT permission notice is preserved in the file header.
 
+## FLAC decoder
+
+- Files: `biliaac/flacdec.c`, `biliaac/flacdec.h`
+- Copyright (c) 2026 Sini. MIT License.
+- A small native FLAC frame decoder adapted for BiliMusic (memory-only input,
+  no stdio/malloc, 16/24-bit stereo frames, strict bounds checks for DASH
+  samples). The original copyright and SPDX MIT license identifier are
+  preserved in the file header.
+
 ## Build scripts
 
 - `tools/build_app_windows.py` is a Python port of the build rules in

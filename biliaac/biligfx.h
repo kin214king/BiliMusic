@@ -262,6 +262,22 @@ static void gf_circle_alpha(uint32_t *fb, int cx, int cy, int r, uint32_t rgb, u
     }
 }
 
+/* Crisp 1px-style ring: pixels inside radius r but outside r-t. */
+static void gf_circle_outline(uint32_t *fb, int cx, int cy, int r, int t, uint32_t rgb)
+{
+    if (r < 1) r = 1;
+    if (t < 1) t = 1;
+    int ri = r - t;
+    if (ri < 0) ri = 0;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= r * r && d2 > ri * ri)
+                gf_px(fb, cx + dx, cy + dy, rgb);
+        }
+    }
+}
+
 /* Crisp thick line built from stamped square brushes with rounded ends. */
 static void gf_line(uint32_t *fb, int x0, int y0, int x1, int y1, int t, uint32_t rgb)
 {
@@ -514,6 +530,15 @@ static void gf_icon_comment(uint32_t *fb, int cx, int cy, uint32_t rgb, uint32_t
     (void)bg;
     gf_rounded_fill(fb, cx - 10, cy - 10, 20, 15, 5, rgb);
     gf_triangle(fb, cx - 5, cy + 3, cx - 2, cy + 10, cx + 3, cy + 4, rgb);
+}
+
+/* Small download arrow used by the experimental local-audio cache button. */
+static void gf_icon_download(uint32_t *fb, int cx, int cy, uint32_t rgb)
+{
+    gf_line(fb, cx, cy - 7, cx, cy + 2, 2, rgb);
+    gf_line(fb, cx - 5, cy - 2, cx, cy + 3, 2, rgb);
+    gf_line(fb, cx + 5, cy - 2, cx, cy + 3, 2, rgb);
+    gf_line(fb, cx - 8, cy + 7, cx + 8, cy + 7, 2, rgb);
 }
 
 /* Filled thumbs-up; colour (accent vs ink) conveys liked state. */
