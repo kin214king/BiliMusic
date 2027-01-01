@@ -27,6 +27,7 @@
 #include "hb_sdk.h"
 #include "hb_raw_surface.h"
 #include "hb_heap.h"
+#include "hb_bt.h"
 #include "nanonet_client.h"
 #include "aacdec.h"
 #include "audio_out.h"
@@ -139,14 +140,14 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define SET_EXP_TITLE_Y    934
 #define SET_EXP_Y          962
 #define SET_ROW_H          62
-#define SET_ABOUT_TITLE_Y  1226
-#define SET_ABOUT_Y        1254
-#define SET_CONTENT_H      1408
+#define SET_ABOUT_TITLE_Y  1412
+#define SET_ABOUT_Y        1440
+#define SET_CONTENT_H      1594
 
 /* App identity shown in 关于 and used by the GitHub release check.  Keep these
  * in sync with README.md / the release tag. */
-#define BILI_APP_VERSION   "0.3.4"
-#define BILI_APP_BUILD     111
+#define BILI_APP_VERSION   "0.3.5"
+#define BILI_APP_BUILD     112
 #define BILI_REPO_SLUG     "kin214king/BiliMusic"
 #define BILI_UPDATE_API    "https://api.github.com/repos/" BILI_REPO_SLUG "/releases/latest"
 
@@ -173,6 +174,8 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define TEST2_MARKER   "/Data/BiliMusic/.selftest2"
 #define PERF_MARKER    "/Data/BiliMusic/.imeperf"
 #define ABOUT_MARKER   "/Data/BiliMusic/.abouttest"
+#define DLQ_MARKER     "/Data/BiliMusic/.dlqtest"
+#define DLF_MARKER     "/Data/BiliMusic/.cachetest"
 
 #define RN_SCREEN_PIX  (RN_SCREEN_W * RN_SCREEN_H)
 #define COVER_W        216
@@ -414,9 +417,29 @@ typedef struct {
     char done[CACHE_PATH_LEN + 8];
     uint64_t total_est;          /* estimated total bytes (bandwidth * duration / 8) */
     uint32_t yields;             /* times an in-flight cache request yielded to audio */
+    uint32_t spd_t0;             /* last 1 s speed sample */
+    uint32_t spd_bytes0;
+    uint32_t spd_bps;            /* smoothed bytes/second */
 } cache_dl_t;
 static cache_dl_t s_cache;
 static uint32_t s_cache_wake_ms;
+
+/* Per-card "download now" request: resolve cid (if needed), ask playurl for
+ * the best AAC stream, then hand the download to the existing s_cache task. */
+typedef struct {
+    int active;
+    int stage;              /* 1 = waiting for cid, 2 = waiting for playurl */
+    int req;
+    uint32_t t0;
+    int quality;
+    bitem_t item;
+    char cand[MAX_CAND][CAND_LEN];
+} card_cache_t;
+static card_cache_t s_ccache;
+
+/* Small global message used by card actions (the player has its own toast). */
+static char s_ui_toast[64];
+static uint32_t s_ui_toast_until;
 
 /* One .meta file next to each completed cache entry.  The cached list is built
  * from these in RAM; audio_id/is_flac let the player reopen the local file. */
@@ -443,6 +466,24 @@ static cache_meta_t s_cache_items[MAX_CACHE_ITEMS];
 static int s_ncache_items;
 static uint8_t s_cache_cover_tried[MAX_CACHE_ITEMS];
 static cache_meta_t s_pending_meta;
+
+/* ---- automatic cache while streaming ("边播边存") ----------------------
+ * Bytes read by the stream reader are appended to a cache file as they are
+ * drained into the parser.  If the track reaches PS_ENDED, the file is
+ * committed (metadata + .done); stop/seek/error/unload deletes the partial
+ * file and leaves normal streaming untouched. */
+typedef struct {
+    int state;                    /* 0 idle, 1 recording, 2 disabled/aborted, 3 done */
+    char path[CACHE_PATH_LEN];
+    char done[CACHE_PATH_LEN + 8];
+    cache_meta_t meta;
+    uint32_t bytes;
+    uint64_t limit_remaining;     /* 0 = unlimited */
+} acache_t;
+static acache_t s_acache;
+static void acache_abort(void);
+static void acache_finish(void);
+
 static int s_cache_scroll;
 static int s_cache_manage;               /* 我的缓存: show per-row delete buttons */
 static int s_cache_delete_idx = -1;      /* pending delete confirmation (-1 = none) */
@@ -472,6 +513,10 @@ static int s_lossless = 0;       /* opt-in Hi-Res FLAC when the video has it */
 static int s_show_status = 1;    /* optional bottom playback-status text */
 static int s_show_dot = 0;       /* optional bottom-left playback status dot */
 static int s_cache_on = 0;       /* experimental local audio cache button */
+static int s_autocache = 0;      /* keep a streamed track after it plays through */
+static int s_show_cache_badge = 1; /* top-left download/cached icon on preview cards */
+static int s_dl_quality = 0;     /* 0 auto, 1 high 192K, 2 std 132K, 3 low 64K, 4 FLAC */
+static int s_dlq_pick = 0;       /* download-quality chooser modal open */
 static int s_show_like = 1;      /* player action row: like button visibility */
 static int s_show_coin = 1;      /* player action row: coin button visibility */
 static int s_show_download = 1;  /* top bar: cache download arrow visibility */
@@ -496,7 +541,18 @@ static const uint64_t k_cache_limits[CACHE_LIMIT_OPTIONS] = {
 static const char *const k_cache_limit_names[CACHE_LIMIT_OPTIONS] = {
     "128 MB", "256 MB", "512 MB", "1 GB", "2 GB", "3 GB", "4 GB", "5 GB", "不限制"
 };
+#define DLQ_OPTIONS 5
+static const char *const k_dlq_names[DLQ_OPTIONS] = {
+    "自动", "高 192K", "标准 132K", "省流 64K", "无损 FLAC"
+};
+static const char *const k_dlq_titles[DLQ_OPTIONS] = {
+    "自动（当前或最高 AAC）", "高音质 · AAC 192K", "标准 · AAC 132K",
+    "省流 · AAC 64K", "无损 · Hi-Res FLAC"
+};
 static int s_online = 0;
+/* Set at launch when A2DP headphones are active: keep the OS Bluetooth stack
+ * alive for local/cached playback instead of letting NanoNET take it over. */
+static int s_bt_audio_hold = 0;
 static int s_net_checked = 0;
 static uint32_t s_net_t0;
 static int s_force_redraw = 1;
@@ -876,6 +932,7 @@ static void player_net_abort(player_t *pl)
     pl->net_mode = 0;
     pl->net_gen++;
     pl->net_seek_init = 0;
+    acache_abort();
     nr_ring_invalidate();
     nr_http_abort_current();
 }
@@ -898,8 +955,11 @@ static void comment_post_reset(void);
 static void os_idle_poke(void);
 static void player_request_audio(uint32_t now);
 static void nr_ring_drain(void);
+static void card_cache_request_item(const bitem_t *it, uint32_t now);
+static void card_cache_cancel(void);
 static int cache_list_bottom(void);
 static void cache_yield_to_audio(uint32_t now);
+static void wbi_prepare(void);
 
 static int tab_to_feed(int tab)
 {
@@ -1007,12 +1067,12 @@ static void ensure_dirs(void)
 
 static void prefs_save(void)
 {
-    uint8_t b[18];
+    uint8_t b[21];
     memset(b, 0, sizeof b);
     b[0] = 'B'; b[1] = 'M'; b[2] = 'T'; b[3] = 'H';
     b[4] = (uint8_t)s_theme;
     b[5] = (uint8_t)s_night;
-    b[6] = 7; b[7] = s_lossless ? 1 : 0;
+    b[6] = 9; b[7] = s_lossless ? 1 : 0;
     b[8] = s_show_status ? 1 : 0;
     b[9] = s_show_dot ? 1 : 0;
     b[10] = s_cache_on ? 1 : 0;
@@ -1023,15 +1083,21 @@ static void prefs_save(void)
     b[15] = s_auto_aac ? 1 : 0;
     b[16] = 0;                  /* former new-IME switch; the new IME is now mandatory */
     b[17] = s_zh9 ? 1 : 0;      /* version 7: 1 = nine-key, 0 = 26-key */
-    hb_fs_write(PREFS_PATH, b, 18);
+    b[18] = s_autocache ? 1 : 0; /* version 8: auto-cache completed playback */
+    b[19] = s_show_cache_badge ? 1 : 0; /* version 9: card top-left cache icon */
+    b[20] = (uint8_t)s_dl_quality;      /* version 9: download audio quality */
+    hb_fs_write(PREFS_PATH, b, 21);
 }
 static void prefs_load(void)
 {
-    uint8_t b[18];
+    uint8_t b[21];
     memset(b, 0, sizeof b);
     s_show_status = 1;          /* old 8-byte files default to shown */
     s_show_dot = 0;             /* opt-in status dot */
     s_cache_on = 0;             /* opt-in experimental cache */
+    s_autocache = 0;
+    s_show_cache_badge = 1;
+    s_dl_quality = 0;
     s_show_like = 1;
     s_show_coin = 1;
     s_show_download = 1;
@@ -1065,6 +1131,13 @@ static void prefs_load(void)
          * version 7 files carry the new meaning; older files migrate to the
          * new setting's default, which is 26-key (nine-key off). */
         if (n >= 18 && b[6] >= 7) s_zh9 = b[17] ? 1 : 0;
+        /* Version 8 adds the auto-cache switch.  Older files inherit the old
+         * behaviour of this build, where the cache switch also controlled the
+         * automatic save. */
+        if (n >= 19) s_autocache = b[18] ? 1 : 0;
+        else s_autocache = s_cache_on;
+        if (n >= 20) s_show_cache_badge = b[19] ? 1 : 0;
+        if (n >= 21) s_dl_quality = (b[20] < DLQ_OPTIONS) ? b[20] : 0;
     }
     if (s_theme < 0 || s_theme > 3) s_theme = 0;
     if (s_night < 0 || s_night > 1) s_night = 0;
@@ -1072,6 +1145,9 @@ static void prefs_load(void)
     if (s_show_status < 0 || s_show_status > 1) s_show_status = 1;
     if (s_show_dot < 0 || s_show_dot > 1) s_show_dot = 0;
     if (s_cache_on < 0 || s_cache_on > 1) s_cache_on = 0;
+    if (s_autocache < 0 || s_autocache > 1) s_autocache = 0;
+    if (s_show_cache_badge < 0 || s_show_cache_badge > 1) s_show_cache_badge = 1;
+    if (s_dl_quality < 0 || s_dl_quality >= DLQ_OPTIONS) s_dl_quality = 0;
     if (s_show_like < 0 || s_show_like > 1) s_show_like = 1;
     if (s_show_coin < 0 || s_show_coin > 1) s_show_coin = 1;
     if (s_show_download < 0 || s_show_download > 1) s_show_download = 1;
@@ -1362,6 +1438,22 @@ static nanonet_api_t *find_live_service(void)
     return NULL;
 }
 
+/* Ask the resident whether an A2DP sink is currently connected.  hb_bt()
+ * returns NULL on older residents, in which case we keep the old behaviour
+ * and let NanoNET manage the controller.  Call this from the UI init path,
+ * not from a touch handler. */
+static int bluetooth_audio_connected(void)
+{
+    const hb_bt_api_t *bt = hb_bt();
+    if (!bt) return 0;
+    hb_bt_status_t st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    bt->poll();
+    bt->status(&st);
+    return st.device != 0;
+}
+
 static int net_try_connect(void)
 {
     if (s_net) return 1;
@@ -1374,9 +1466,10 @@ static int net_try_connect(void)
         return 0;
     }
     nano_log_attach(s_net->log);
-    s_net->bt_auto_connect();
+    if (!s_bt_audio_hold) s_net->bt_auto_connect();
     s_net_checked = 0;
-    diag_begin("NET_INIT"); diag_kv("net_ver", s_net->version); diag_end();
+    diag_begin("NET_INIT"); diag_kv("net_ver", s_net->version);
+    diag_kv("bt_audio_hold", (uint32_t)s_bt_audio_hold); diag_end();
     return 1;
 }
 
@@ -1393,7 +1486,10 @@ static void net_poll_status(uint32_t now)
         if (on != s_online) {
             s_online = on;
             diag_begin("NET"); diag_kv("online", (uint32_t)on); diag_kv("state", (uint32_t)st.state); diag_end();
-            if (on) s_pending_load = 1;
+            if (on) {
+                s_pending_load = 1;
+                if (s_logged_in) wbi_prepare();
+            }
             s_force_redraw = 1;
         }
         int act = active_feed();
@@ -2010,6 +2106,13 @@ static void player_toast(const char *msg)
     if (!s_player.active) return;
     gf_copy(s_player.toast, sizeof s_player.toast, msg);
     s_player.toast_until = hb_time_uptime_ms() + 1900u;
+    s_force_redraw = 1;
+}
+
+static void ui_toast(const char *msg)
+{
+    gf_copy(s_ui_toast, sizeof s_ui_toast, msg ? msg : "");
+    s_ui_toast_until = hb_time_uptime_ms() + 1900u;
     s_force_redraw = 1;
 }
 
@@ -3559,6 +3662,73 @@ static const char *json_best_audio(const char *json, const char **out_start,
     return best;
 }
 
+/* AAC download quality: 0/1 = best available, 2 = ~132K, 3 = ~64K.
+ * If the requested stream is absent, fall back to the nearest lower tier,
+ * then to the lowest (or best) available stream. */
+static const char *json_audio_quality(const char *json, int quality,
+                                      const char **out_start, const char **out_end,
+                                      int *out_id, int *out_bw)
+{
+    const char *dash = strstr(json, "\"dash\":");
+    if (!dash) return NULL;
+    dash += 7;
+    json_skip_ws(&dash);
+    if (*dash != '{') return NULL;
+    const char *dend = json_obj_end(dash);
+    if (!dend) return NULL;
+    const char *q = strstr(dash, "\"audio\":[");
+    if (!q || q >= dend) return NULL;
+    q += 9;
+    const char *best = NULL, *best_end = NULL;
+    const char *low = NULL, *low_end = NULL;
+    const char *fit = NULL, *fit_end = NULL;
+    const char *exact = NULL, *exact_end = NULL;
+    long best_bw = -1, low_bw = -1, fit_bw = -1, exact_bw = -1;
+    long best_id = 0, low_id = 0, fit_id = 0, exact_id = 0;
+    long target_id = quality == 2 ? 30232 : quality == 3 ? 30216 : 0;
+    long target_bw = quality == 2 ? 132000 : quality == 3 ? 64000 : 0;
+    while (*q) {
+        json_skip_ws(&q);
+        if (*q == ']' || *q == ',' || !*q) {
+            if (*q == ',') q++; else if (*q == ']') break; else break;
+            continue;
+        }
+        if (*q != '{') { q++; continue; }
+        const char *start = q;
+        const char *end = json_obj_end(start);
+        if (!end) break;
+        long bw = jr_num(start, end, "bandwidth");
+        long id = jr_num(start, end, "id");
+        if (bw < 0) bw = 0;
+        if (id < 0) id = 0;
+        if (bw > best_bw) { best_bw = bw; best = start; best_end = end; best_id = id; }
+        if (!low || bw < low_bw) { low_bw = bw; low = start; low_end = end; low_id = id; }
+        if (target_id && id == target_id) {
+            exact = start; exact_end = end; exact_id = id; exact_bw = bw;
+        }
+        if (target_bw && bw <= target_bw && bw > fit_bw) {
+            fit = start; fit_end = end; fit_id = id; fit_bw = bw;
+        }
+        q = end;
+    }
+    const char *sel = best, *sel_end = best_end;
+    long sel_id = best_id, sel_bw = best_bw;
+    if (quality == 2) {
+        if (exact) { sel = exact; sel_end = exact_end; sel_id = exact_id; sel_bw = exact_bw; }
+        else if (fit) { sel = fit; sel_end = fit_end; sel_id = fit_id; sel_bw = fit_bw; }
+        else if (low) { sel = low; sel_end = low_end; sel_id = low_id; sel_bw = low_bw; }
+    } else if (quality == 3) {
+        if (exact) { sel = exact; sel_end = exact_end; sel_id = exact_id; sel_bw = exact_bw; }
+        else if (low) { sel = low; sel_end = low_end; sel_id = low_id; sel_bw = low_bw; }
+    }
+    if (!sel) return NULL;
+    *out_start = sel;
+    *out_end = sel_end;
+    *out_id = (int)sel_id;
+    *out_bw = (int)sel_bw;
+    return sel;
+}
+
 static const char *json_flac_audio(const char *json, const char **out_start,
                                    const char **out_end, int *out_id, int *out_bw)
 {
@@ -3652,6 +3822,10 @@ static int collect_audio_candidates(const char *json)
 static void player_init_playback_state(void)
 {
     player_t *pl = &s_player;
+    s_acache.state = 0;
+    s_acache.bytes = 0;
+    s_acache.path[0] = 0;
+    s_acache.done[0] = 0;
     pl->local = 0;
     pl->local_size = 0;
     pl->local_path[0] = 0;
@@ -5610,20 +5784,25 @@ static void player_retry(void)
 }
 
 /* Play an entry from the profile page's upload list (feed = -1). */
+static void upload_to_item(const upload_t *u, bitem_t *it)
+{
+    memset(it, 0, sizeof *it);
+    gf_copy(it->bvid, sizeof it->bvid, u->bvid);
+    gf_copy(it->aid, sizeof it->aid, u->aid);
+    gf_copy(it->title, sizeof it->title, u->title);
+    gf_copy(it->owner, sizeof it->owner, u->owner[0] ? u->owner : s_prof_name);
+    gf_copy(it->owner_mid, sizeof it->owner_mid, s_prof_mid);
+    gf_copy(it->pic, sizeof it->pic, u->pic);
+    it->duration = u->duration;
+    it->view = u->view;
+}
+
 static void play_upload(int idx, int keep_log)
 {
     if (idx < 0 || idx >= s_nuploads) return;
     const upload_t *u = &s_uploads[idx];
     bitem_t it;
-    memset(&it, 0, sizeof it);
-    gf_copy(it.bvid, sizeof it.bvid, u->bvid);
-    gf_copy(it.aid, sizeof it.aid, u->aid);
-    gf_copy(it.title, sizeof it.title, u->title);
-    gf_copy(it.owner, sizeof it.owner, u->owner[0] ? u->owner : s_prof_name);
-    gf_copy(it.owner_mid, sizeof it.owner_mid, s_prof_mid);
-    gf_copy(it.pic, sizeof it.pic, u->pic);
-    it.duration = u->duration;
-    it.view = u->view;
+    upload_to_item(u, &it);
     play_item(&it, -1, idx, keep_log);
 }
 
@@ -6812,6 +6991,7 @@ static void pump_player(uint32_t now)
             pl->state = PS_ENDED;
             pl->paused_elapsed_ms = pl->item.duration * 1000u;
             player_free_decoder();
+            acache_finish();
             diag_begin("TRACK_END"); diag_kv("elapsed_ms", pl->paused_elapsed_ms); diag_kv("loaded", pl->bytes_loaded);
             diag_kv("consumed", pl->bytes_consumed); diag_end();
             s_force_redraw = 1;
@@ -6852,6 +7032,7 @@ static void pump_player(uint32_t now)
             pl->state = PS_ENDED;
             pl->paused_elapsed_ms = pl->item.duration * 1000u;
             player_free_decoder();
+            acache_finish();
             diag_begin("TRACK_END"); diag_kv("elapsed_ms", pl->paused_elapsed_ms); diag_kv("loaded", pl->bytes_loaded);
             diag_kv("consumed", pl->bytes_consumed); diag_end();
             s_force_redraw = 1;
@@ -7013,6 +7194,159 @@ static void cache_save_covers_for(const char *bvid)
     }
 }
 
+/* ---- automatic playback cache ------------------------------------------- */
+
+static int acache_limit_ok(uint64_t *remaining)
+{
+    uint64_t used = cache_scan_used();
+    s_cache_used = used;
+    uint64_t limit = k_cache_limits[s_cache_limit_idx];
+    if (!limit) { *remaining = 0; return 1; }
+    if (used >= limit) return 0;
+    *remaining = limit - used;
+    return 1;
+}
+
+static void acache_fill_meta(const player_t *pl)
+{
+    cache_meta_t *m = &s_acache.meta;
+    memset(m, 0, sizeof *m);
+    m->magic = CACHE_META_MAGIC;
+    m->version = CACHE_META_VERSION;
+    gf_copy(m->bvid, sizeof m->bvid, pl->item.bvid);
+    gf_copy(m->aid, sizeof m->aid, pl->item.aid);
+    gf_copy(m->cid, sizeof m->cid, pl->item.cid);
+    gf_copy(m->title, sizeof m->title, pl->item.title);
+    gf_copy(m->owner, sizeof m->owner, pl->item.owner);
+    gf_copy(m->owner_mid, sizeof m->owner_mid, pl->item.owner_mid);
+    gf_copy(m->pic, sizeof m->pic, pl->item.pic);
+    m->duration = pl->item.duration;
+    m->view = pl->item.view;
+    m->audio_id = pl->audio_sel_id;
+    m->is_flac = pl->audio_is_flac ? 1u : 0u;
+    m->bandwidth = (uint32_t)pl->audio_sel_bw;
+    m->flags = 1;
+}
+
+static int acache_try_start(player_t *pl)
+{
+    if (s_acache.state != 0) return 0;
+    s_acache.state = 2;                 /* one decision per track */
+    if (!s_autocache || !pl->active || pl->local || !pl->item.bvid[0] ||
+        pl->audio_sel_id <= 0 || pl->bytes_loaded != 0 || pl->bytes_consumed != 0 ||
+        pl->base_ms != 0 || pl->seek_phase != 0 || pl->net_start_off != 0) {
+        if (!s_autocache && pl->item.bvid[0]) {
+            diag_begin("ACACHE_SKIP"); diag_ks("bvid", pl->item.bvid);
+            diag_ks("reason", "disabled"); diag_end();
+        }
+        return 0;
+    }
+    if (cache_find_best_idx(pl->item.bvid) >= 0 ||
+        cache_is_complete(pl->item.bvid, pl->audio_sel_id))
+        return 0;
+    if (s_cache.active) return 0;
+    char path[CACHE_PATH_LEN], done[CACHE_PATH_LEN + 8];
+    cache_build_paths(pl->item.bvid, pl->audio_sel_id, path, sizeof path, done, sizeof done);
+    char mpath[CACHE_PATH_LEN + 16];
+    cache_meta_path(mpath, sizeof mpath, pl->item.bvid, pl->audio_sel_id);
+    if (hb_fs_exists(path)) hb_fs_remove(path);
+    if (hb_fs_exists(done)) hb_fs_remove(done);
+    if (hb_fs_exists(mpath)) hb_fs_remove(mpath);
+    uint64_t remaining = 0;
+    if (!acache_limit_ok(&remaining)) {
+        diag_begin("ACACHE_SKIP"); diag_ks("bvid", pl->item.bvid);
+        diag_ks("reason", "limit"); diag_end();
+        return 0;
+    }
+    if (!hb_fs_stream_open(path)) {
+        diag_begin("ACACHE_SKIP"); diag_ks("bvid", pl->item.bvid);
+        diag_ks("reason", "open"); diag_end();
+        return 0;
+    }
+    acache_fill_meta(pl);
+    s_acache.bytes = 0;
+    s_acache.limit_remaining = remaining;
+    gf_copy(s_acache.path, sizeof s_acache.path, path);
+    gf_copy(s_acache.done, sizeof s_acache.done, done);
+    s_acache.state = 1;
+    diag_begin("ACACHE_START"); diag_ks("bvid", pl->item.bvid);
+    diag_kv("id", (uint32_t)pl->audio_sel_id); diag_kv("flac", (uint32_t)pl->audio_is_flac);
+    diag_kv("remain_kb", (uint32_t)(remaining >> 10)); diag_end();
+    s_force_redraw = 1;
+    return 1;
+}
+
+static void acache_write(const uint8_t *data, uint32_t n)
+{
+    if (s_acache.state != 1 || !n) return;
+    if (s_acache.limit_remaining &&
+        (uint64_t)s_acache.bytes + (uint64_t)n > s_acache.limit_remaining) {
+        diag_begin("ACACHE_ABORT"); diag_ks("bvid", s_acache.meta.bvid);
+        diag_ks("reason", "limit"); diag_end();
+        acache_abort();
+        return;
+    }
+    if (!hb_fs_stream_write(data, n)) {
+        diag_begin("ACACHE_ABORT"); diag_ks("bvid", s_acache.meta.bvid);
+        diag_ks("reason", "write"); diag_end();
+        acache_abort();
+        return;
+    }
+    s_acache.bytes += n;
+}
+
+static void acache_abort(void)
+{
+    if (s_acache.state == 1) {
+        hb_fs_stream_close();
+        if (s_acache.path[0]) hb_fs_remove(s_acache.path);
+        diag_begin("ACACHE_ABORT"); diag_ks("bvid", s_acache.meta.bvid);
+        diag_kv("bytes", s_acache.bytes); diag_end();
+        s_acache.bytes = 0;
+        s_acache.state = 2;
+        s_force_redraw = 1;
+    } else if (s_acache.state == 0) {
+        s_acache.state = 2;
+    }
+}
+
+static void acache_finish(void)
+{
+    player_t *pl = &s_player;
+    if (s_acache.state != 1) return;
+    if (!pl->eof || s_acache.bytes != pl->bytes_loaded) {
+        diag_begin("ACACHE_ABORT"); diag_ks("bvid", s_acache.meta.bvid);
+        diag_ks("reason", "incomplete"); diag_end();
+        acache_abort();
+        return;
+    }
+    hb_fs_stream_close();
+    s_acache.meta.bytes = s_acache.bytes;
+    s_acache.meta.flags = 1;
+    char mpath[CACHE_PATH_LEN + 16];
+    cache_meta_path(mpath, sizeof mpath, s_acache.meta.bvid, s_acache.meta.audio_id);
+    int mok = hb_fs_write(mpath, &s_acache.meta, (uint32_t)sizeof s_acache.meta);
+    int ok = mok && hb_fs_write(s_acache.done, "1", 1);
+    if (!ok) {
+        if (mok) hb_fs_remove(mpath);
+        hb_fs_remove(s_acache.path);
+        diag_begin("ACACHE_FAIL"); diag_ks("bvid", s_acache.meta.bvid);
+        diag_kv("bytes", s_acache.bytes); diag_kv("meta", (uint32_t)mok); diag_end();
+        s_acache.state = 2;
+        player_toast("自动缓存失败");
+        s_force_redraw = 1;
+        return;
+    }
+    s_cache_used += (uint64_t)s_acache.bytes;
+    s_acache.state = 3;
+    cache_scan_meta();
+    cache_save_covers_for(s_acache.meta.bvid);
+    diag_begin("ACACHE_DONE"); diag_ks("bvid", s_acache.meta.bvid);
+    diag_kv("id", (uint32_t)s_acache.meta.audio_id); diag_kv("bytes", s_acache.bytes); diag_end();
+    player_toast("播完已自动缓存");
+    s_force_redraw = 1;
+}
+
 static void cache_complete(void)
 {
     hb_fs_stream_close();
@@ -7119,6 +7453,21 @@ static void cache_send_request(uint32_t now)
 static void cache_poll(uint32_t now)
 {
     if (!s_cache.active || !s_net) return;
+    /* Smoothed download speed: 1 s byte samples with an EMA so the 32 KB
+     * request bursts do not make the number jump between 0 and 30+ KB/s. */
+    if (!s_cache.spd_t0) {
+        s_cache.spd_t0 = now;
+        s_cache.spd_bytes0 = s_cache.bytes;
+    } else if ((int32_t)(now - s_cache.spd_t0) >= 1000u) {
+        uint32_t dt = now - s_cache.spd_t0;
+        uint32_t db = s_cache.bytes - s_cache.spd_bytes0;
+        uint32_t inst = dt ? (uint32_t)((uint64_t)db * 1000ull / dt) : 0;
+        if (!s_cache.spd_bps) s_cache.spd_bps = inst;
+        else s_cache.spd_bps = (s_cache.spd_bps * 7u + inst) / 8u;
+        s_cache.spd_t0 = now;
+        s_cache.spd_bytes0 = s_cache.bytes;
+        s_force_redraw = 1;
+    }
     /* There is no background execution in a RAW surface app.  While a cache
      * download is active, reset the OS idle clock so the screen does not sleep
      * and cut the download off. */
@@ -7197,11 +7546,21 @@ static void cache_start_from_player(uint32_t now)
     player_t *pl = &s_player;
     if (!s_cache_on) return;
     if (!s_net) { player_toast("网络不可用"); return; }
+    if (s_acache.state == 1) { player_toast("正在边播边缓存"); return; }
+    if (s_ccache.active) {
+        if (!strcmp(s_ccache.item.bvid, pl->item.bvid)) {
+            card_cache_cancel();
+            player_toast("已取消缓存");
+        } else {
+            player_toast("正在准备缓存");
+        }
+        return;
+    }
     if (!pl->active || !pl->item.bvid[0] || pl->audio_sel_id <= 0) {
         player_toast("音频还未准备好");
         return;
     }
-    if (cache_is_complete(pl->item.bvid, pl->audio_sel_id)) {
+    if (cache_has_bvid(pl->item.bvid)) {
         player_toast("已缓存");
         return;
     }
@@ -7210,7 +7569,7 @@ static void cache_start_from_player(uint32_t now)
         return;
     }
     if (s_cache.active) {
-        if (!strcmp(s_cache.bvid, pl->item.bvid) && s_cache.audio_id == pl->audio_sel_id) {
+        if (!strcmp(s_cache.bvid, pl->item.bvid)) {
             cache_cancel(1);
             player_toast("已取消缓存");
         } else {
@@ -7220,6 +7579,10 @@ static void cache_start_from_player(uint32_t now)
     }
     if (pl->ncand <= 0 || pl->ci < 0 || pl->ci >= pl->ncand || !pl->cand[pl->ci][0]) {
         player_toast("音频还未准备好");
+        return;
+    }
+    if (s_dl_quality != 0) {
+        card_cache_request_item(&pl->item, now);
         return;
     }
     char path[CACHE_PATH_LEN], done[CACHE_PATH_LEN + 8];
@@ -7251,6 +7614,9 @@ static void cache_start_from_player(uint32_t now)
     s_cache.total_est = (pl->audio_sel_bw > 0 && pl->item.duration > 0)
         ? (uint64_t)pl->audio_sel_bw * (uint64_t)pl->item.duration / 8ull : 0ull;
     s_cache.yields = 0;
+    s_cache.spd_t0 = 0;
+    s_cache.spd_bytes0 = 0;
+    s_cache.spd_bps = 0;
     s_cache.audio_id = pl->audio_sel_id;
     s_cache.is_flac = pl->audio_is_flac;
     gf_copy(s_cache.bvid, sizeof s_cache.bvid, pl->item.bvid);
@@ -7282,6 +7648,270 @@ static void cache_start_from_player(uint32_t now)
     s_force_redraw = 1;
 }
 
+/* ---- cache a video straight from its list card -------------------------- */
+
+static void card_cache_fail(const char *msg)
+{
+    if (s_net && s_ccache.req > 0) {
+        s_net->req_free(s_ccache.req);
+        s_ccache.req = 0;
+    }
+    s_ccache.active = 0;
+    s_ccache.stage = 0;
+    s_ccache.req = 0;
+    diag_begin("CCACHE_FAIL"); diag_ks("bvid", s_ccache.item.bvid);
+    diag_ks("msg", msg ? msg : ""); diag_end();
+    ui_toast(msg ? msg : "缓存失败");
+    s_force_redraw = 1;
+}
+
+static void card_cache_cancel(void)
+{
+    if (s_net && s_ccache.req > 0) {
+        s_net->req_free(s_ccache.req);
+        s_ccache.req = 0;
+    }
+    s_ccache.active = 0;
+    s_ccache.stage = 0;
+}
+
+static void card_cache_start_playurl(uint32_t now)
+{
+    if (!s_net || !s_ccache.item.bvid[0] || !s_ccache.item.cid[0]) {
+        card_cache_fail("缺少视频信息");
+        return;
+    }
+    int q = s_ccache.quality;
+    int want_flac = (q == 4);
+    int signed_url = 0;
+    char wrid[33];
+    wrid[0] = 0;
+    uint32_t wts = 0;
+    if (want_flac) {
+        if (!s_logged_in) {
+            card_cache_fail("无损下载需登录");
+            return;
+        }
+        wts = wbi_ready() ? wbi_now_ts(now) : 0;
+        if (wts && bili_wbi_sign_playurl(s_ccache.item.bvid, s_ccache.item.cid,
+                                         "4048", "1", "64", wts,
+                                         s_wbi_mixin, wrid)) {
+            signed_url = 1;
+        } else {
+            wbi_prepare();
+        }
+    }
+    char url[360];
+    url[0] = 0;
+    gf_copy(url, sizeof url, signed_url
+            ? "https://api.bilibili.com/x/player/wbi/playurl?bvid="
+            : "https://api.bilibili.com/x/player/playurl?bvid=");
+    gf_append(url, sizeof url, s_ccache.item.bvid);
+    gf_append(url, sizeof url, "&cid=");
+    gf_append(url, sizeof url, s_ccache.item.cid);
+    if (signed_url) {
+        gf_append(url, sizeof url, "&fnval=4048&fourk=1&qn=64");
+        gf_append(url, sizeof url, "&wts=");
+        gf_append_u32(url, sizeof url, wts);
+        gf_append(url, sizeof url, "&w_rid=");
+        gf_append(url, sizeof url, wrid);
+    } else {
+        gf_append(url, sizeof url, want_flac ? "&qn=64&fnval=4048&fourk=1"
+                                            : "&qn=64&fnval=16&fourk=1");
+    }
+    diag_begin("CCACHE_PLAYURL"); diag_ks("bvid", s_ccache.item.bvid);
+    diag_kv("q", (uint32_t)q); diag_kv("flac", (uint32_t)want_flac);
+    diag_kv("signed", (uint32_t)signed_url); diag_end();
+    nn_http_opts_t o;
+    memset(&o, 0, sizeof o);
+    o.timeout_ms = 25000;
+    o.max_body = 512u * 1024u;
+    s_ccache.stage = 2;
+    s_ccache.t0 = now;
+    s_ccache.req = s_net->req_http("GET", url, req_headers(), NULL, 0, &o);
+    if (s_ccache.req <= 0) {
+        s_ccache.req = 0;
+        card_cache_fail("缓存地址请求失败");
+    }
+    s_force_redraw = 1;
+}
+
+/* Start a cache download for an item that is not the currently playing track. */
+static int cache_begin_item(const bitem_t *item, int audio_id, int audio_bw,
+                            int is_flac, const char *url, uint32_t now)
+{
+    if (!s_net || !item || !item->bvid[0] || audio_id <= 0 || !url || !url[0])
+        return 0;
+    if (s_cache.active || s_acache.state == 1) return 0;
+    char path[CACHE_PATH_LEN], done[CACHE_PATH_LEN + 8];
+    cache_build_paths(item->bvid, audio_id, path, sizeof path, done, sizeof done);
+    hb_fs_mkdir(CACHE_DIR);
+    if (hb_fs_exists(path)) hb_fs_remove(path);
+    s_cache_used = cache_scan_used();
+    uint64_t limit = k_cache_limits[s_cache_limit_idx];
+    if (limit && s_cache_used >= limit) {
+        diag_begin("CACHE_LIMIT"); diag_ks("bvid", item->bvid);
+        diag_kv("used_mb", (uint32_t)(s_cache_used >> 20));
+        diag_kv("limit_mb", (uint32_t)(limit >> 20)); diag_end();
+        return 0;
+    }
+    if (!hb_fs_stream_open(path)) return 0;
+    s_cache.active = 1;
+    s_cache.req = 0;
+    s_cache.start = 0;
+    s_cache.t0 = now;
+    s_cache.bytes = 0;
+    s_cache.retries = 0;
+    s_cache.retry_at = 0;
+    s_cache.log_mb = 0;
+    s_cache_wake_ms = 0;
+    s_cache.total_est = (audio_bw > 0 && item->duration > 0)
+        ? (uint64_t)audio_bw * (uint64_t)item->duration / 8ull : 0ull;
+    s_cache.yields = 0;
+    s_cache.spd_t0 = 0;
+    s_cache.spd_bytes0 = 0;
+    s_cache.spd_bps = 0;
+    s_cache.audio_id = audio_id;
+    s_cache.is_flac = is_flac;
+    gf_copy(s_cache.bvid, sizeof s_cache.bvid, item->bvid);
+    gf_copy(s_cache.url, sizeof s_cache.url, url);
+    gf_copy(s_cache.path, sizeof s_cache.path, path);
+    gf_copy(s_cache.done, sizeof s_cache.done, done);
+    memset(&s_pending_meta, 0, sizeof s_pending_meta);
+    s_pending_meta.magic = CACHE_META_MAGIC;
+    s_pending_meta.version = CACHE_META_VERSION;
+    gf_copy(s_pending_meta.bvid, sizeof s_pending_meta.bvid, item->bvid);
+    gf_copy(s_pending_meta.aid, sizeof s_pending_meta.aid, item->aid);
+    gf_copy(s_pending_meta.cid, sizeof s_pending_meta.cid, item->cid);
+    gf_copy(s_pending_meta.title, sizeof s_pending_meta.title, item->title);
+    gf_copy(s_pending_meta.owner, sizeof s_pending_meta.owner, item->owner);
+    gf_copy(s_pending_meta.owner_mid, sizeof s_pending_meta.owner_mid, item->owner_mid);
+    gf_copy(s_pending_meta.pic, sizeof s_pending_meta.pic, item->pic);
+    s_pending_meta.duration = item->duration;
+    s_pending_meta.view = item->view;
+    s_pending_meta.audio_id = audio_id;
+    s_pending_meta.is_flac = is_flac ? 1u : 0u;
+    s_pending_meta.bandwidth = (uint32_t)audio_bw;
+    diag_begin("CACHE_START"); diag_ks("bvid", s_cache.bvid);
+    diag_ks("src", "card");
+    diag_kv("id", (uint32_t)s_cache.audio_id); diag_kv("flac", (uint32_t)s_cache.is_flac);
+    diag_kv("used_mb", (uint32_t)(s_cache_used >> 20));
+    diag_kv("est_mb", (uint32_t)(s_cache.total_est >> 20));
+    diag_kv("limit_mb", (uint32_t)(limit >> 20)); diag_end();
+    cache_send_request(now);
+    s_force_redraw = 1;
+    return 1;
+}
+
+static void card_cache_request_item(const bitem_t *it, uint32_t now)
+{
+    if (!it || !it->bvid[0]) return;
+    if (!s_cache_on) { ui_toast("音频缓存已关闭"); return; }
+    if (cache_has_bvid(it->bvid)) { ui_toast("已缓存"); return; }
+    if (s_ccache.active) { ui_toast("正在准备缓存"); return; }
+    if (s_cache.active) { ui_toast("已有缓存任务"); return; }
+    if (s_acache.state == 1) { ui_toast("正在边播边缓存"); return; }
+    if (!s_net || !s_online) { ui_toast("网络未连接"); return; }
+    memset(&s_ccache, 0, sizeof s_ccache);
+    s_ccache.item = *it;
+    s_ccache.quality = s_dl_quality;
+    s_ccache.active = 1;
+    s_ccache.req = 0;
+    s_ccache.t0 = now;
+    diag_begin("CCACHE_REQ"); diag_ks("bvid", it->bvid);
+    diag_kv("cid", (uint32_t)(it->cid[0] ? 1 : 0)); diag_end();
+    if (it->cid[0]) {
+        card_cache_start_playurl(now);
+    } else {
+        char url[192];
+        url[0] = 0;
+        gf_copy(url, sizeof url, "https://api.bilibili.com/x/player/pagelist?bvid=");
+        gf_append(url, sizeof url, it->bvid);
+        nn_http_opts_t o;
+        memset(&o, 0, sizeof o);
+        o.timeout_ms = 15000;
+        o.max_body = 32u * 1024u;
+        s_ccache.stage = 1;
+        s_ccache.req = s_net->req_http("GET", url, req_headers(), NULL, 0, &o);
+        if (s_ccache.req <= 0) {
+            s_ccache.req = 0;
+            card_cache_fail("获取视频信息失败");
+        }
+    }
+    s_force_redraw = 1;
+}
+
+static void card_cache_poll(uint32_t now)
+{
+    if (!s_ccache.active) return;
+    if (!s_net) { card_cache_fail("网络不可用"); return; }
+    if (s_ccache.req <= 0) { card_cache_fail("缓存请求失败"); return; }
+    const char *body = NULL;
+    uint32_t len = 0;
+    int status = 0;
+    nn_req_state_t st = s_net->req_poll(s_ccache.req, &body, &len, &status);
+    if (st == NN_REQ_PENDING) {
+        if ((int32_t)(now - s_ccache.t0) > 30000) {
+            s_net->req_free(s_ccache.req);
+            s_ccache.req = 0;
+            card_cache_fail("缓存信息超时");
+        }
+        return;
+    }
+    int id = s_ccache.req;
+    s_ccache.req = 0;
+    if (st != NN_REQ_DONE || status != 200 || !body || !len) {
+        s_net->req_free(id);
+        card_cache_fail("缓存准备失败");
+        return;
+    }
+    if (s_ccache.stage == 1) {
+        char cid[24];
+        cid[0] = 0;
+        extract_num_field(body, body + len, "cid", cid, sizeof cid);
+        s_net->req_free(id);
+        if (!cid[0]) { card_cache_fail("未找到视频 CID"); return; }
+        gf_copy(s_ccache.item.cid, sizeof s_ccache.item.cid, cid);
+        card_cache_start_playurl(now);
+        return;
+    }
+    long code = jr_num(body, body + len, "code");
+    if (code != 0) {
+        s_net->req_free(id);
+        card_cache_fail("视频暂不可缓存");
+        return;
+    }
+    int q = s_ccache.quality;
+    int is_flac = (q == 4);
+    const char *astart = NULL, *aend = NULL;
+    int aid = 0, abw = 0;
+    const char *found = is_flac
+        ? json_flac_audio(body, &astart, &aend, &aid, &abw)
+        : json_audio_quality(body, q, &astart, &aend, &aid, &abw);
+    if (!found) {
+        s_net->req_free(id);
+        card_cache_fail(is_flac ? "该视频没有无损音质" : "未找到音频流");
+        return;
+    }
+    int n = fill_candidates(s_ccache.cand, astart, aend);
+    s_net->req_free(id);
+    if (n <= 0) { card_cache_fail("未找到音频地址"); return; }
+    if (s_cache.active) { card_cache_fail("已有缓存任务"); return; }
+    if (s_acache.state == 1) { card_cache_fail("正在边播边缓存"); return; }
+    bitem_t it = s_ccache.item;
+    s_ccache.active = 0;
+    s_ccache.stage = 0;
+    if (!cache_begin_item(&it, aid, abw, is_flac, s_ccache.cand[0], now)) {
+        card_cache_fail("无法开始缓存");
+        return;
+    }
+    diag_begin("CCACHE_START"); diag_ks("bvid", it.bvid);
+    diag_kv("id", (uint32_t)aid); diag_kv("bw", (uint32_t)abw);
+    diag_kv("flac", (uint32_t)is_flac); diag_kv("q", (uint32_t)q); diag_end();
+    ui_toast("开始缓存");
+    s_force_redraw = 1;
+}
+
 /* Progress shown in 我的缓存 / 正在缓存.  NanoNET's async API does not expose
  * Content-Range, so the total is estimated from the playurl stream bandwidth
  * and the video duration; the byte count is exact. */
@@ -7303,6 +7933,24 @@ static void cache_fmt_mb(char *out, int cap, uint64_t bytes)
         gf_append_u32(out, cap, (uint32_t)(tenths % 10ull));
     }
     gf_append(out, cap, " MB");
+}
+
+static void cache_fmt_speed(char *out, int cap, uint32_t bps)
+{
+    out[0] = 0;
+    if (bps >= 1024u * 1024u) {
+        uint64_t t = (uint64_t)bps * 10ull / (1024ull * 1024ull);
+        gf_append_u32(out, cap, (uint32_t)(t / 10ull));
+        gf_append(out, cap, ".");
+        gf_append_u32(out, cap, (uint32_t)(t % 10ull));
+        gf_append(out, cap, " MB/s");
+    } else {
+        uint64_t t = (uint64_t)bps * 10ull / 1024ull;
+        gf_append_u32(out, cap, (uint32_t)(t / 10ull));
+        gf_append(out, cap, ".");
+        gf_append_u32(out, cap, (uint32_t)(t % 10ull));
+        gf_append(out, cap, " KB/s");
+    }
 }
 
 /* ======================================================================== */
@@ -7416,14 +8064,20 @@ static void draw_header_chrome(uint32_t *fb, const bili_palette_t *p, int now, i
  * video has a completed local audio cache. */
 static void draw_cache_check(uint32_t *fb, const bili_palette_t *p, int cx, int cy, int r)
 {
-    gf_circle_alpha(fb, cx, cy + 1, r + 1, 0x000000, 48);
-    gf_circle(fb, cx, cy, r, p->accent);
-    gf_icon_check(fb, cx, cy, p->accent_ink);
+    (void)r;
+    gf_icon_check(fb, cx + 1, cy + 1, 0x000000);
+    gf_icon_check(fb, cx, cy, p->accent);
+}
+
+static void draw_cache_button(uint32_t *fb, const bili_palette_t *p, int cx, int cy, int r)
+{
+    (void)r;
+    gf_icon_download(fb, cx + 1, cy + 1, 0x000000);
+    gf_icon_download(fb, cx, cy, p->accent);
 }
 
 static void draw_card(uint32_t *fb, const bili_palette_t *p, bitem_t *it, int card_y, int list_bot, uint32_t now)
 {
-    (void)now;
     int x = CARD_X, w = CARD_W;
     gf_rrect(fb, x, card_y, w, CARD_H, 12, p->card, 1, p->border);
     int cy = card_y;
@@ -7434,7 +8088,19 @@ static void draw_card(uint32_t *fb, const bili_palette_t *p, bitem_t *it, int ca
         int loading = (s_cov_kind == CK_CARD && !strcmp(s_cov_bvid, it->bvid));
         draw_cover_placeholder(fb, x, cy, COVER_W, CARD_COVER_H, 12, p, it->bvid, loading);
     }
-    if (cache_has_bvid(it->bvid)) draw_cache_check(fb, p, x + 16, cy + 16, 9);
+    if (s_show_cache_badge) {
+        if (cache_has_bvid(it->bvid)) {
+            draw_cache_check(fb, p, x + 16, cy + 16, 9);
+        } else if (s_cache_on) {
+            if ((s_cache.active && !strcmp(s_cache.bvid, it->bvid)) ||
+                (s_ccache.active && !strcmp(s_ccache.item.bvid, it->bvid)) ||
+                (s_acache.state == 1 && !strcmp(s_acache.meta.bvid, it->bvid))) {
+                gf_spinner(fb, x + 16, cy + 16, (now / 80u) & 7u, p->accent, p->bg);
+            } else {
+                draw_cache_button(fb, p, x + 16, cy + 16, 10);
+            }
+        }
+    }
     /* duration pill over the cover, bottom-right */
     char durbuf[24];
     gf_fmt_time(durbuf, sizeof durbuf, it->duration);
@@ -7576,18 +8242,35 @@ static void draw_feed_list(uint32_t *fb, const bili_palette_t *p, feed_t *f, uin
             int gy = 128;
             uint32_t soft = gf_mix(p->accent, p->bg, 75);
             gf_circle(fb, 120, gy + 18, 34, soft);
-            if (f->err) {
+            const char *title, *sub, *btn = NULL;
+            if (!s_net) {
+                title = "NanoNET 不可用";
+                sub = "请先在 BT PAN 中连接蓝牙网络";
+                btn = "重新检测";
+            } else if (!s_online) {
+                title = f->err ? "加载失败" : "蓝牙网络未连接";
+                sub = f->err ? f->errmsg
+                    : (s_bt_audio_hold ? "已保留蓝牙耳机，联网会占用蓝牙"
+                                       : "轻触连接 BT PAN，或到 Bridge 中连接");
+                btn = "连接网络";
+            } else if (f->err) {
+                title = "加载失败";
+                sub = f->errmsg;
+                btn = "轻触重试";
+            } else {
+                title = "正在连接网络…";
+                sub = "蓝牙网络就绪后会自动加载";
+            }
+            if (btn) {
                 gf_text_mid(fb, 112, gy + 4, 16, 28, "!", RN_FONT_XL, p->accent);
             } else {
                 gf_spinner(fb, 120, gy + 18, (now / 80u) & 7u, p->accent, soft);
             }
-            const char *title = f->err ? "加载失败" : (s_net ? "正在连接网络…" : "NanoNET 不可用");
             gf_text_mid(fb, 20, gy + 64, 200, 26, title, RN_FONT_LG, p->ink);
-            const char *sub = f->err ? f->errmsg : (s_net ? "蓝牙网络就绪后会自动加载" : "请先在 BT PAN 中连接蓝牙网络");
             gf_text_mid(fb, 16, gy + 92, 208, 22, sub, RN_FONT_SM, p->muted);
-            if (f->err || !s_net) {
+            if (btn) {
                 gf_rrect(fb, 72, gy + 130, 96, 34, 17, p->accent, 0, 0);
-                gf_text_mid(fb, 72, gy + 130, 96, 34, f->err ? "轻触重试" : "重新检测", RN_FONT_MD, p->accent_ink);
+                gf_text_mid(fb, 72, gy + 130, 96, 34, btn, RN_FONT_MD, p->accent_ink);
             } else {
                 gf_spinner(fb, 120, gy + 140, (now / 90u) & 7u, p->muted, p->bg);
             }
@@ -7831,8 +8514,9 @@ static void draw_player(uint32_t *fb, uint32_t now)
     /* top bar: same vertical position as the back icon on every other page */
     gf_icon_back(fb, 24, 24, p->ink);
     if (s_cache_on && s_show_download) {
-        int busy = s_cache.active && !strcmp(s_cache.bvid, pl->item.bvid) &&
-                   s_cache.audio_id == pl->audio_sel_id;
+        int busy = (s_cache.active && !strcmp(s_cache.bvid, pl->item.bvid)) ||
+                   (s_ccache.active && !strcmp(s_ccache.item.bvid, pl->item.bvid)) ||
+                   (s_acache.state == 1 && !strcmp(s_acache.meta.bvid, pl->item.bvid));
         gf_icon_download(fb, 190, 24, busy ? p->accent : p->ink);
     }
     gf_icon_comment(fb, 220, 24, p->ink, tint);   /* comment: alone in the top-right */
@@ -8136,7 +8820,20 @@ static void draw_upload_row(uint32_t *fb, const bili_palette_t *p, const upload_
         gf_rrect(fb, 10, y + 8, UPL_COVER_W, UPL_COVER_H, 8, gf_mix(p->accent, p->card, 18), 0, 0);
         gf_icon_play(fb, 54, y + 33, 8, p->accent_ink);
     }
-    if (cache_has_bvid(u->bvid)) draw_cache_check(fb, p, 10 + 16, y + 8 + 16, 9);
+    if (s_show_cache_badge) {
+        if (cache_has_bvid(u->bvid)) {
+            draw_cache_check(fb, p, 10 + 16, y + 8 + 16, 9);
+        } else if (s_cache_on) {
+            if ((s_cache.active && !strcmp(s_cache.bvid, u->bvid)) ||
+                (s_ccache.active && !strcmp(s_ccache.item.bvid, u->bvid)) ||
+                (s_acache.state == 1 && !strcmp(s_acache.meta.bvid, u->bvid))) {
+                uint32_t now = hb_time_uptime_ms();
+                gf_spinner(fb, 26, y + 24, (now / 80u) & 7u, p->accent, p->bg);
+            } else {
+                draw_cache_button(fb, p, 26, y + 24, 10);
+            }
+        }
+    }
     char db[16]; db[0] = 0;
     gf_fmt_time(db, sizeof db, u->duration);
     gf_rrect_alpha(fb, 10 + UPL_COVER_W - 42, y + 8 + UPL_COVER_H - 19, 38, 16, 5, 0x000000, 160);
@@ -8340,7 +9037,7 @@ static void draw_caching_view(uint32_t *fb, uint32_t now)
         gf_circle(fb, 120, 142, 34, soft);
         gf_icon_download(fb, 120, 142, p->accent);
         gf_text_mid(fb, 20, 190, 200, 24, "暂无缓存任务", RN_FONT_LG, p->ink);
-        gf_text_mid(fb, 20, 220, 200, 20, "在播放页点下载箭头开始缓存", RN_FONT_XS, p->muted);
+        gf_text_mid(fb, 20, 220, 200, 20, "在视频卡片或播放页点下载箭头", RN_FONT_XS, p->muted);
         if (s_player.active) draw_mini_player(fb, p, now);
         return;
     }
@@ -8392,6 +9089,16 @@ static void draw_caching_view(uint32_t *fb, uint32_t now)
     }
     gf_text_mid(fb, 12, 198, 216, 18, line, RN_FONT_XS, p->muted);
 
+    /* current smoothed download speed */
+    {
+        char spdb[32], sline[64];
+        cache_fmt_speed(spdb, sizeof spdb, s_cache.spd_bps);
+        sline[0] = 0;
+        gf_copy(sline, sizeof sline, "下载速度 ");
+        gf_append(sline, sizeof sline, spdb);
+        gf_text_mid(fb, 12, 216, 216, 18, sline, RN_FONT_XS, p->accent);
+    }
+
     /* status */
     const char *st = "正在下载";
     uint32_t stcol = p->muted;
@@ -8405,13 +9112,13 @@ static void draw_caching_view(uint32_t *fb, uint32_t now)
         st = "播放优先，已让路下载";
         stcol = p->accent;
     }
-    gf_text_mid(fb, 12, 224, 216, 20, st, RN_FONT_SM, stcol);
+    gf_text_mid(fb, 12, 236, 216, 20, st, RN_FONT_SM, stcol);
 
     /* cancel button */
-    gf_rrect(fb, 68, 254, 104, 34, 17, p->card, 1, p->border);
-    gf_text_mid(fb, 68, 254, 104, 34, "取消缓存", RN_FONT_MD, p->accent);
-    gf_text_mid(fb, 20, 300, 200, 18, "取消后不会保留未完成的缓存", RN_FONT_XS, p->muted);
-    gf_text_mid(fb, 20, 320, 200, 18, "离开此页不会中断缓存", RN_FONT_XS, p->muted);
+    gf_rrect(fb, 68, 262, 104, 34, 17, p->card, 1, p->border);
+    gf_text_mid(fb, 68, 262, 104, 34, "取消缓存", RN_FONT_MD, p->accent);
+    gf_text_mid(fb, 20, 310, 200, 18, "取消后不会保留未完成的缓存", RN_FONT_XS, p->muted);
+    gf_text_mid(fb, 20, 330, 200, 18, "离开此页不会中断缓存", RN_FONT_XS, p->muted);
 
     if (s_player.active) draw_mini_player(fb, p, now);
 }
@@ -8653,7 +9360,7 @@ static void draw_themes(uint32_t *fb, uint32_t now)
 
     /* 实验性功能：一整张大卡，四行 62px，不做压缩 */
     gf_text(fb, 16, SET_EXP_TITLE_Y + oy, 180, "实验性功能", RN_FONT_MD, p->accent, false);
-    gf_rrect(fb, 16, SET_EXP_Y + oy, 208, 248, 12, p->card, 1, p->border);
+    gf_rrect(fb, 16, SET_EXP_Y + oy, 208, 434, 12, p->card, 1, p->border);
     int ey = SET_EXP_Y;
     gf_text(fb, 28, ey + 6 + oy, 62, "无损音质", RN_FONT_MD, p->ink, false);
     gf_rrect(fb, 95, ey + 6 + oy, 43, 18, 9, p->card, 1, p->accent);
@@ -8668,8 +9375,29 @@ static void draw_themes(uint32_t *fb, uint32_t now)
     gf_rect(fb, 28, ey + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
     ey += SET_ROW_H;
     gf_text(fb, 28, ey + 6 + oy, 148, "音频缓存", RN_FONT_MD, p->ink, false);
-    gf_text(fb, 28, ey + 28 + oy, 150, "下载当前音轨到本地", RN_FONT_XS, p->muted, false);
+    gf_text(fb, 28, ey + 28 + oy, 160, "手动缓存：播放页与卡片", RN_FONT_XS, p->muted, false);
     draw_setting_switch(fb, p, 174, ey + 18 + oy, s_cache_on);
+    gf_rect(fb, 28, ey + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    ey += SET_ROW_H;
+    gf_text(fb, 28, ey + 6 + oy, 148, "自动缓存播放内容", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, ey + 28 + oy, 160, "完整播放后自动保存到本地", RN_FONT_XS, p->muted, false);
+    draw_setting_switch(fb, p, 174, ey + 18 + oy, s_autocache);
+    gf_rect(fb, 28, ey + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    ey += SET_ROW_H;
+    gf_text(fb, 28, ey + 6 + oy, 148, "卡片缓存图标", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, ey + 28 + oy, 160, "封面左上显示下载/已缓存", RN_FONT_XS, p->muted, false);
+    draw_setting_switch(fb, p, 174, ey + 18 + oy, s_show_cache_badge);
+    gf_rect(fb, 28, ey + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    ey += SET_ROW_H;
+    gf_text(fb, 28, ey + 6 + oy, 120, "下载音质", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, ey + 28 + oy, 160, "手动与卡片下载音质", RN_FONT_XS, p->muted, false);
+    {
+        char qt[40];
+        qt[0] = 0;
+        gf_copy(qt, sizeof qt, k_dlq_names[s_dl_quality]);
+        gf_append(qt, sizeof qt, " ›");
+        gf_text_right(fb, 104, ey + 6 + oy, 118, 18, qt, RN_FONT_MD, p->accent);
+    }
     gf_rect(fb, 28, ey + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
     ey += SET_ROW_H;
     gf_text(fb, 28, ey + 6 + oy, 120, "缓存大小上限", RN_FONT_MD, p->ink, false);
@@ -8744,6 +9472,22 @@ static void draw_themes(uint32_t *fb, uint32_t now)
         }
         gf_append(usedbuf, sizeof usedbuf, " · 超出上限后停止缓存");
         gf_text_mid(fb, x, y + 174, w, 16, usedbuf, RN_FONT_XS, p->muted);
+    }
+    if (s_dlq_pick) {
+        gf_rect_alpha(fb, 0, 0, RN_SCREEN_W, RN_SCREEN_H, 0x000000, 150);
+        int x = 16, y = 96, w = 208, h = 272;
+        gf_rrect(fb, x, y, w, h, 16, p->card, 1, p->border);
+        gf_text_mid(fb, x, y + 10, w, 24, "下载音质", RN_FONT_MD, p->ink);
+        gf_rect(fb, x + 16, y + 38, w - 32, 1, gf_mix(p->bg, p->border, 80));
+        for (int i = 0; i < DLQ_OPTIONS; i++) {
+            int ry = y + 48 + i * 38;
+            int sel = (i == s_dl_quality);
+            gf_rrect(fb, x + 12, ry, w - 24, 32, 8, sel ? p->accent : p->bg, 1,
+                     sel ? p->accent : p->border);
+            gf_text_mid(fb, x + 12, ry, w - 24, 32, k_dlq_titles[i], RN_FONT_SM,
+                        sel ? p->accent_ink : p->ink);
+        }
+        gf_text_mid(fb, x, y + h - 26, w, 16, "无损需登录大会员", RN_FONT_XS, p->muted);
     }
 }
 
@@ -9477,8 +10221,20 @@ static void handle_feed_tap(int x, int y)
             }
             return;
         }
-        if (f->err || !s_net) {
-            if (!s_net) { if (!net_try_connect()) return; }
+        int btn = (x >= 72 && x < 168 && y >= 258 && y < 292);
+        if (!s_net) {
+            if (btn) net_try_connect();
+            return;
+        }
+        if (!s_online) {
+            if (!btn) return;
+            f->err = 0; f->errmsg[0] = 0; f->retry_at = 0;
+            s_bt_audio_hold = 0;
+            s_net->bt_auto_connect();
+            return;
+        }
+        if (f->err) {
+            if (!btn) return;
             f->err = 0; f->errmsg[0] = 0; f->retry_at = 0;
             feed_start_load(fi, 0);
         }
@@ -9489,6 +10245,11 @@ static void handle_feed_tap(int x, int y)
     int idx = ry / cell;
     int off = ry % cell;
     if (idx >= 0 && idx < f->count && off < CARD_H) {
+        if (s_show_cache_badge && s_cache_on && off < 34 && x >= 12 && x < 46 &&
+            !cache_has_bvid(f->items[idx].bvid)) {
+            card_cache_request_item(&f->items[idx], hb_time_uptime_ms());
+            return;
+        }
         play_item(&f->items[idx], fi, idx, s_selftest_active ? 1 : 0);
         return;
     }
@@ -9787,6 +10548,24 @@ static void handle_tap(int x, int y, uint32_t now)
             break;
         }
         case V_THEMES: {
+            if (s_dlq_pick) {
+                int mx = 16, my = 96;
+                for (int i = 0; i < DLQ_OPTIONS; i++) {
+                    int oy = my + 48 + i * 38;
+                    if (x >= mx + 12 && x < mx + 196 && y >= oy && y < oy + 32) {
+                        s_dl_quality = i;
+                        s_dlq_pick = 0;
+                        prefs_save();
+                        diag_begin("DL_QUALITY");
+                        diag_kv("q", (uint32_t)i); diag_end();
+                        s_force_redraw = 1;
+                        return;
+                    }
+                }
+                s_dlq_pick = 0;
+                s_force_redraw = 1;
+                return;
+            }
             if (s_cache_limit_pick) {
                 int mx = 16, my = 104;
                 for (int i = 0; i < CACHE_LIMIT_OPTIONS; i++) {
@@ -9809,6 +10588,7 @@ static void handle_tap(int x, int y, uint32_t now)
             }
             if (y < 48 && x < 56) {
                 s_cache_limit_pick = 0;
+                s_dlq_pick = 0;
                 s_themes_scroll = 0;
                 s_view = s_themes_return;
                 s_force_redraw = 1;
@@ -9917,7 +10697,10 @@ static void handle_tap(int x, int y, uint32_t now)
             ey += SET_ROW_H;
             if (cy >= ey && cy < ey + SET_ROW_H && x >= 16 && x < 224) {
                 s_cache_on = !s_cache_on;
-                if (!s_cache_on) cache_cancel(1);
+                if (!s_cache_on) {
+                    cache_cancel(1);
+                    card_cache_cancel();
+                }
                 prefs_save();
                 diag_begin("AUDIO_CACHE"); diag_kv("on", (uint32_t)s_cache_on); diag_end();
                 s_force_redraw = 1;
@@ -9925,8 +10708,33 @@ static void handle_tap(int x, int y, uint32_t now)
             }
             ey += SET_ROW_H;
             if (cy >= ey && cy < ey + SET_ROW_H && x >= 16 && x < 224) {
+                s_autocache = !s_autocache;
+                if (!s_autocache) acache_abort();
+                prefs_save();
+                diag_begin("AUTOCACHE"); diag_kv("on", (uint32_t)s_autocache); diag_end();
+                s_force_redraw = 1;
+                return;
+            }
+            ey += SET_ROW_H;
+            if (cy >= ey && cy < ey + SET_ROW_H && x >= 16 && x < 224) {
+                s_show_cache_badge = !s_show_cache_badge;
+                prefs_save();
+                diag_begin("CACHE_BADGE"); diag_kv("on", (uint32_t)s_show_cache_badge); diag_end();
+                s_force_redraw = 1;
+                return;
+            }
+            ey += SET_ROW_H;
+            if (cy >= ey && cy < ey + SET_ROW_H && x >= 16 && x < 224) {
+                s_dlq_pick = 1;
+                s_cache_limit_pick = 0;
+                s_force_redraw = 1;
+                return;
+            }
+            ey += SET_ROW_H;
+            if (cy >= ey && cy < ey + SET_ROW_H && x >= 16 && x < 224) {
                 s_cache_modal_used = cache_scan_used();
                 s_cache_limit_pick = 1;
+                s_dlq_pick = 0;
                 s_force_redraw = 1;
                 return;
             }
@@ -9967,7 +10775,7 @@ static void handle_tap(int x, int y, uint32_t now)
                 s_force_redraw = 1;
                 return;
             }
-            if (s_cache.active && x >= 68 && x <= 172 && y >= 254 && y <= 288) {
+            if (s_cache.active && x >= 68 && x <= 172 && y >= 262 && y <= 296) {
                 cache_cancel(1);
                 cache_scan_meta();
                 s_view = V_CACHE;
@@ -10125,7 +10933,19 @@ static void handle_pointer(int x, int y, int down, uint32_t now)
                         if (s_upl_state == 3 && s_nuploads == 0) { s_upl_retry = 1; s_upl_state = 0; s_force_redraw = 1; }
                         else if (s_upl_state == 2) {
                             int idx = (s_press_y - USER_LIST_TOP + s_upl_scroll) / UPL_ROW_H;
-                            if (idx >= 0 && idx < s_nuploads) play_upload(idx, 0);
+                            if (idx >= 0 && idx < s_nuploads) {
+                                const upload_t *u = &s_uploads[idx];
+                                int row_y = USER_LIST_TOP + idx * UPL_ROW_H - s_upl_scroll;
+                                if (s_show_cache_badge && s_cache_on && !cache_has_bvid(u->bvid) &&
+                                    s_press_x >= 10 && s_press_x < 46 &&
+                                    s_press_y >= row_y + 4 && s_press_y < row_y + 44) {
+                                    bitem_t it;
+                                    upload_to_item(u, &it);
+                                    card_cache_request_item(&it, hb_time_uptime_ms());
+                                } else {
+                                    play_upload(idx, 0);
+                                }
+                            }
                         }
                     }
                 }
@@ -10224,7 +11044,7 @@ static void handle_pointer(int x, int y, int down, uint32_t now)
         } else if (down && s_prev_down) {
             int dy = y - s_press_y, ady = gf_abs(dy);
             if (ady > s_moved) s_moved = ady;
-            if (s_moved > 8 && !s_cache_limit_pick && s_press_y >= 44) {
+        if (s_moved > 8 && !s_cache_limit_pick && !s_dlq_pick && s_press_y >= 44) {
                 s_themes_scroll -= (y - s_last_y);
                 settings_clamp_scroll();
                 s_drag_mode = 1;
@@ -10345,6 +11165,14 @@ typedef struct {
     int tail_mode;       /* short focused run (.selftest2) */
     int perf_mode;       /* audio-playing input latency run (.imeperf) */
     int about_mode;      /* About page + update check run (.abouttest) */
+    int dlq_mode;        /* download-quality + badge switch run (.dlqtest) */
+    int dlq_badge0;      /* settings restored at the end of dlq_mode */
+    int dlq_quality0;
+    int dlf_mode;        /* real 64K download + FLAC start run (.cachetest) */
+    int dlf_quality0;
+    int dlf_shot_done;
+    uint32_t dlf_start;
+    bitem_t dlf_item;
     int last_logged_step;
     int follow_initial;
     int follow_toggled;
@@ -10767,21 +11595,448 @@ static void imeperf_tick(uint32_t now)
     }
 }
 
+/* Focused run for the "卡片缓存图标" switch and "下载音质" chooser
+ * (.dlqtest marker).  Every interaction uses a scripted real tap, and the
+ * screenshots let the UI be checked after the device is reconnected. */
+static void dlqtest_tick(uint32_t now)
+{
+    switch (s_test.step) {
+        case 0:
+            s_test.dlq_badge0 = s_show_cache_badge;
+            s_test.dlq_quality0 = s_dl_quality;
+            s_view = V_THEMES;
+            s_themes_scroll = SET_CONTENT_H - RN_SCREEN_H;
+            settings_clamp_scroll();
+            s_dlq_pick = 0;
+            s_cache_limit_pick = 0;
+            s_force_redraw = 1;
+            diag_begin("DLQ_TEST_START");
+            diag_kv("badge0", (uint32_t)s_test.dlq_badge0);
+            diag_kv("quality0", (uint32_t)s_test.dlq_quality0);
+            diag_kv("scroll", (uint32_t)s_themes_scroll);
+            diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("dlq01_settings_rows");
+            s_test.step = 1; s_test.wait_until = now + 800u;
+            break;
+        case 1:
+            /* Hit-test the 卡片缓存图标 row through the real settings tap path. */
+            selftest_tap(120, SET_EXP_Y + 4 * SET_ROW_H + 31 - s_themes_scroll);
+            s_test.step = 2; s_test.wait_until = now + 550u;
+            break;
+        case 2: {
+            int want = s_test.dlq_badge0 ? 0 : 1;
+            int ok = (s_show_cache_badge == want);
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_BADGE_TAP"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("now", (uint32_t)s_show_cache_badge); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("dlq02_badge_toggled");
+            s_test.step = 3; s_test.wait_until = now + 600u;
+            break;
+        }
+        case 3:
+            /* Force badge off for the home comparison screenshot, then load home. */
+            s_show_cache_badge = 0;
+            s_force_redraw = 1;
+            s_view = V_HOME;
+            s_test.wait_kind = TS_WAIT_FEED;
+            s_test.t0 = now;
+            s_test.step = 4; s_test.wait_until = now + 500u;
+            break;
+        case 4:
+            if (!selftest_feed_ready(FEED_REC) && now - s_test.t0 < 12000u) break;
+            if (!selftest_feed_ready(FEED_REC)) {
+                s_test.fails++;
+                diag_begin("DLQ_FAIL"); diag_kv("step", 4u); diag_kv("why", 1u); diag_end();
+            }
+            s_test.wait_kind = 0;
+            draw_current(rn_fb(), now);
+            test_shot("dlq03_home_no_badge");
+            s_test.step = 5; s_test.wait_until = now + 700u;
+            break;
+        case 5:
+            selftest_tap(219, 25);          /* home -> settings */
+            s_test.step = 6; s_test.wait_until = now + 650u;
+            break;
+        case 6:
+            /* settings opens at the top; scroll to the new experimental rows,
+             * pre-set the badge to the opposite of the original so the next
+             * tap returns it to the original value. */
+            s_themes_scroll = SET_CONTENT_H - RN_SCREEN_H;
+            settings_clamp_scroll();
+            s_show_cache_badge = s_test.dlq_badge0 ? 0 : 1;
+            s_force_redraw = 1;
+            s_test.step = 7; s_test.wait_until = now + 300u;
+            break;
+        case 7:
+            selftest_tap(120, SET_EXP_Y + 4 * SET_ROW_H + 31 - s_themes_scroll);
+            s_test.step = 8; s_test.wait_until = now + 550u;
+            break;
+        case 8: {
+            int ok = (s_show_cache_badge == s_test.dlq_badge0);
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_BADGE_RESTORE"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("now", (uint32_t)s_show_cache_badge); diag_end();
+            selftest_tap(120, SET_EXP_Y + 5 * SET_ROW_H + 31 - s_themes_scroll);
+            s_test.step = 9; s_test.wait_until = now + 550u;
+            break;
+        }
+        case 9: {
+            int ok = s_dlq_pick;
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_MODAL_OPEN"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("view", (uint32_t)s_view); diag_end();
+            if (s_dlq_pick) {
+                draw_current(rn_fb(), now);
+                test_shot("dlq04_quality_modal");
+                /* third option = 省流 64K */
+                selftest_tap(120, 96 + 48 + 3 * 38 + 16);
+            }
+            s_test.step = 10; s_test.wait_until = now + 550u;
+            break;
+        }
+        case 10: {
+            int ok = !s_dlq_pick && s_dl_quality == 3;
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_PICK_64K"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("q", (uint32_t)s_dl_quality); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("dlq05_quality_64k");
+            selftest_tap(120, SET_EXP_Y + 5 * SET_ROW_H + 31 - s_themes_scroll);
+            s_test.step = 11; s_test.wait_until = now + 550u;
+            break;
+        }
+        case 11:
+            if (!s_dlq_pick) s_test.fails++;
+            /* fourth option = 无损 FLAC */
+            selftest_tap(120, 96 + 48 + 4 * 38 + 16);
+            s_test.step = 12; s_test.wait_until = now + 550u;
+            break;
+        case 12: {
+            int ok = !s_dlq_pick && s_dl_quality == 4;
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_PICK_FLAC"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("q", (uint32_t)s_dl_quality); diag_end();
+            draw_current(rn_fb(), now);
+            test_shot("dlq06_quality_flac");
+            selftest_tap(120, SET_EXP_Y + 5 * SET_ROW_H + 31 - s_themes_scroll);
+            s_test.step = 13; s_test.wait_until = now + 550u;
+            break;
+        }
+        case 13:
+            if (!s_dlq_pick) s_test.fails++;
+            selftest_tap(120, 96 + 48 + s_test.dlq_quality0 * 38 + 16);
+            s_test.step = 14; s_test.wait_until = now + 550u;
+            break;
+        case 14: {
+            int ok = !s_dlq_pick && s_dl_quality == s_test.dlq_quality0;
+            if (!ok) s_test.fails++;
+            diag_begin("DLQ_RESTORE"); diag_kv("ok", (uint32_t)ok);
+            diag_kv("q", (uint32_t)s_dl_quality);
+            diag_kv("want", (uint32_t)s_test.dlq_quality0); diag_end();
+            s_show_cache_badge = s_test.dlq_badge0;
+            prefs_save();
+            diag_begin("DLQ_PREFS");
+            diag_kv("size", hb_fs_size(PREFS_PATH)); diag_end();
+            s_view = V_HOME;
+            s_force_redraw = 1;
+            s_test.step = 15; s_test.wait_until = now + 700u;
+            break;
+        }
+        case 15:
+            draw_current(rn_fb(), now);
+            test_shot("dlq07_home_restored");
+            diag_begin("DLQ_TEST_DONE");
+            diag_kv("fails", (uint32_t)s_test.fails);
+            diag_kv("badge", (uint32_t)s_show_cache_badge);
+            diag_kv("quality", (uint32_t)s_dl_quality); diag_end();
+            hb_fs_remove(DLQ_MARKER);
+            s_test.step = 16; s_test.wait_until = now + 2500u;
+            break;
+        case 16:
+            if (now >= s_test.wait_until) board_watchdog_reset();
+            break;
+        default:
+            s_test.step = -1;
+            break;
+    }
+}
+
+/* Real cache test (.cachetest): download a known 69 s clip as AAC 64K to
+ * completion, then start the known FLAC stream just far enough to prove that
+ * login + WBI + the FLAC selector all work and bytes are arriving.  The FLAC
+ * fixture is ~85 MB, so that second phase is deliberately cancelled after the
+ * first chunk; a full FLAC download would take far too long on this link. */
+static cache_meta_t *dlftest_find_meta(const char *bvid)
+{
+    for (int i = 0; i < s_ncache_items; i++)
+        if (!strcmp(s_cache_items[i].bvid, bvid)) return &s_cache_items[i];
+    return NULL;
+}
+
+static void dlftest_prepare_item(bitem_t *it, const char *bvid, const char *cid,
+                                 const char *title, uint32_t duration)
+{
+    memset(it, 0, sizeof *it);
+    gf_copy(it->bvid, sizeof it->bvid, bvid);
+    gf_copy(it->cid, sizeof it->cid, cid);
+    gf_copy(it->title, sizeof it->title, title);
+    gf_copy(it->owner, sizeof it->owner, "BiliMusic 自检");
+    it->duration = duration;
+}
+
+static void dlftest_tick(uint32_t now)
+{
+    switch (s_test.step) {
+        case 0:
+            if (now - s_test.start_ms < 30000u && (!s_net || !s_online)) break;
+            if (!s_net || !s_online) {
+                s_test.fails++;
+                diag_begin("DLF_FAIL"); diag_kv("stage", 0u); diag_kv("reason", 1u); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            if (!s_cache_on) {
+                s_test.fails++;
+                diag_begin("DLF_FAIL"); diag_kv("stage", 0u); diag_kv("reason", 2u); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            s_test.dlf_quality0 = s_dl_quality;
+            diag_begin("DLF_TEST_START");
+            diag_kv("quality0", (uint32_t)s_test.dlf_quality0); diag_end();
+            dlftest_prepare_item(&s_test.dlf_item, "BV1e1UQzVENh", "44713706878",
+                                 "下载音质自检（64K）", 69u);
+            diag_begin("DLF_64K_TARGET"); diag_ks("bvid", s_test.dlf_item.bvid);
+            diag_kv("dur", 69u); diag_end();
+            if (dlftest_find_meta("BV1e1UQzVENh")) {
+                /* a previous attempt may have completed already */
+                s_test.step = 4; s_test.wait_until = now + 200u;
+                break;
+            }
+            s_dl_quality = 3;
+            card_cache_request_item(&s_test.dlf_item, now);
+            s_test.dlf_start = now;
+            s_test.step = 1; s_test.wait_until = now + 300u;
+            break;
+        case 1:
+            if (s_ccache.active) {
+                if (now - s_test.dlf_start > 30000u) {
+                    card_cache_cancel();
+                    s_test.fails++;
+                    diag_begin("DLF_FAIL"); diag_kv("stage", 1u); diag_kv("reason", 1u); diag_end();
+                    s_test.step = 20; s_test.wait_until = now + 200u;
+                } else {
+                    s_test.wait_until = now + 250u;
+                }
+                break;
+            }
+            if (s_cache.active) {
+                if (s_cache.audio_id != 30216 || s_cache.is_flac) {
+                    s_test.fails++;
+                    diag_begin("DLF_64K_WRONG"); diag_kv("id", (uint32_t)s_cache.audio_id);
+                    diag_kv("flac", (uint32_t)s_cache.is_flac); diag_end();
+                    cache_cancel(1);
+                    s_test.step = 20; s_test.wait_until = now + 200u;
+                    break;
+                }
+                diag_begin("DLF_64K_SELECTED");
+                diag_kv("id", (uint32_t)s_cache.audio_id);
+                diag_kv("est_kb", (uint32_t)(s_cache.total_est >> 10)); diag_end();
+                s_view = V_CACHING;
+                s_force_redraw = 1;
+                s_test.step = 2; s_test.wait_until = now + 500u;
+                break;
+            }
+            if (dlftest_find_meta("BV1e1UQzVENh")) {
+                s_test.step = 4; s_test.wait_until = now + 200u;
+                break;
+            }
+            s_test.fails++;
+            diag_begin("DLF_FAIL"); diag_kv("stage", 1u); diag_kv("reason", 2u); diag_end();
+            s_test.step = 20; s_test.wait_until = now + 200u;
+            break;
+        case 2:
+            if (cache_has_bvid("BV1e1UQzVENh")) {
+                s_test.step = 4; s_test.wait_until = now + 300u;
+                break;
+            }
+            if (!s_cache.active) {
+                s_test.fails++;
+                diag_begin("DLF_FAIL"); diag_kv("stage", 2u); diag_kv("reason", 3u); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            if (now - s_test.dlf_start > 180000u) {
+                s_test.fails++;
+                diag_begin("DLF_FAIL"); diag_kv("stage", 2u); diag_kv("reason", 4u);
+                diag_kv("bytes", s_cache.bytes); diag_end();
+                cache_cancel(1);
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            if (!s_test.dlf_shot_done && s_cache.bytes >= 32768u &&
+                now - s_test.dlf_start >= 1500u) {
+                s_test.dlf_shot_done = 1;
+                if (s_view != V_CACHING) { s_view = V_CACHING; s_force_redraw = 1; }
+                draw_current(rn_fb(), now);
+                test_shot("dlf01_downloading_64k");
+            }
+            s_test.wait_until = now + 400u;
+            break;
+        case 4: {
+            cache_meta_t *m = dlftest_find_meta("BV1e1UQzVENh");
+            int ok = 0;
+            if (m) {
+                char ap[CACHE_PATH_LEN + 16], dp[CACHE_PATH_LEN + 24];
+                cache_build_paths(m->bvid, m->audio_id, ap, sizeof ap, dp, sizeof dp);
+                uint32_t fsz = hb_fs_exists(ap) ? hb_fs_size(ap) : 0;
+                int doneok = hb_fs_exists(dp);
+                ok = (m->audio_id == 30216 && m->is_flac == 0 && fsz > 0 &&
+                      fsz == m->bytes && doneok);
+                diag_begin("DLF_64K_DONE"); diag_kv("ok", (uint32_t)ok);
+                diag_kv("id", (uint32_t)m->audio_id); diag_kv("flac", m->is_flac);
+                diag_kv("bytes", m->bytes); diag_kv("file", fsz);
+                diag_kv("done", (uint32_t)(doneok ? 1 : 0)); diag_end();
+            } else {
+                diag_begin("DLF_64K_MISSING"); diag_end();
+            }
+            if (!ok) s_test.fails++;
+            s_view = V_CACHE;
+            s_cache_scroll = 0;
+            s_cache_manage = 0;
+            s_cache_delete_idx = -1;
+            s_cache_return_view = V_HOME;
+            s_force_redraw = 1;
+            s_test.step = 5; s_test.wait_until = now + 600u;
+            break;
+        }
+        case 5:
+            draw_current(rn_fb(), now);
+            test_shot("dlf02_cache_list_64k");
+            if (!s_logged_in) {
+                diag_begin("DLF_FLAC_SKIP"); diag_kv("reason", 1u); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 400u;
+                break;
+            }
+            if (dlftest_find_meta("BV1FNb16BEh1")) {
+                cache_meta_t *fm = dlftest_find_meta("BV1FNb16BEh1");
+                diag_begin("DLF_FLAC_SKIP"); diag_kv("reason", 2u);
+                diag_kv("id", (uint32_t)(fm ? fm->audio_id : 0)); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 400u;
+                break;
+            }
+            dlftest_prepare_item(&s_test.dlf_item, "BV1FNb16BEh1", "40934834719",
+                                 "下载音质自检（FLAC）", 1772u);
+            diag_begin("DLF_FLAC_TARGET"); diag_ks("bvid", s_test.dlf_item.bvid); diag_end();
+            s_dl_quality = 4;
+            card_cache_request_item(&s_test.dlf_item, now);
+            s_test.dlf_start = now;
+            s_test.step = 6; s_test.wait_until = now + 250u;
+            break;
+        case 6:
+            if (s_ccache.active) {
+                if (now - s_test.dlf_start > 30000u) {
+                    card_cache_cancel();
+                    s_test.fails++;
+                    diag_begin("DLF_FAIL"); diag_kv("stage", 6u); diag_kv("reason", 1u); diag_end();
+                    s_test.step = 20; s_test.wait_until = now + 200u;
+                } else {
+                    s_test.wait_until = now + 250u;
+                }
+                break;
+            }
+            if (s_cache.active) {
+                if (s_cache.audio_id != 30251 || !s_cache.is_flac) {
+                    s_test.fails++;
+                    diag_begin("DLF_FLAC_WRONG"); diag_kv("id", (uint32_t)s_cache.audio_id);
+                    diag_kv("flac", (uint32_t)s_cache.is_flac); diag_end();
+                    cache_cancel(1);
+                    s_test.step = 20; s_test.wait_until = now + 200u;
+                    break;
+                }
+                diag_begin("DLF_FLAC_START"); diag_kv("ok", 1u);
+                diag_kv("id", (uint32_t)s_cache.audio_id);
+                diag_kv("flac", (uint32_t)s_cache.is_flac);
+                diag_kv("est_kb", (uint32_t)(s_cache.total_est >> 10)); diag_end();
+                s_view = V_CACHING;
+                s_force_redraw = 1;
+                s_test.step = 7; s_test.wait_until = now + 500u;
+                break;
+            }
+            s_test.fails++;
+            diag_begin("DLF_FLAC_FAIL"); diag_kv("stage", 6u); diag_kv("reason", 2u); diag_end();
+            s_test.step = 20; s_test.wait_until = now + 300u;
+            break;
+        case 7:
+            if (!s_cache.active) {
+                s_test.fails++;
+                diag_begin("DLF_FLAC_FAIL"); diag_kv("stage", 7u); diag_kv("reason", 3u); diag_end();
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            if (s_cache.bytes >= 32768u) {
+                diag_begin("DLF_FLAC_PARTIAL"); diag_kv("ok", 1u);
+                diag_kv("bytes", s_cache.bytes); diag_kv("id", (uint32_t)s_cache.audio_id);
+                diag_kv("flac", (uint32_t)s_cache.is_flac); diag_end();
+                if (s_view != V_CACHING) { s_view = V_CACHING; s_force_redraw = 1; }
+                draw_current(rn_fb(), now);
+                test_shot("dlf03_downloading_flac");
+                cache_cancel(1);
+                s_test.step = 20; s_test.wait_until = now + 300u;
+                break;
+            }
+            if (now - s_test.dlf_start > 15000u) {
+                s_test.fails++;
+                diag_begin("DLF_FLAC_PARTIAL"); diag_kv("ok", 0u);
+                diag_kv("bytes", s_cache.bytes); diag_kv("reason", 1u); diag_end();
+                cache_cancel(1);
+                s_test.step = 20; s_test.wait_until = now + 200u;
+                break;
+            }
+            s_test.wait_until = now + 250u;
+            break;
+        case 20:
+            s_dl_quality = s_test.dlf_quality0;
+            prefs_save();
+            s_view = V_HOME;
+            s_force_redraw = 1;
+            diag_begin("DLF_TEST_DONE"); diag_kv("fails", (uint32_t)s_test.fails);
+            diag_kv("quality_restored", (uint32_t)s_dl_quality); diag_end();
+            hb_fs_remove(DLF_MARKER);
+            s_test.step = 21; s_test.wait_until = now + 2500u;
+            break;
+        case 21:
+            if (now >= s_test.wait_until) board_watchdog_reset();
+            break;
+        default:
+            s_test.step = -1;
+            break;
+    }
+}
+
 static void selftest_tick(uint32_t now, int *x, int *y, int *down)
 {
     if (!s_selftest_active || s_test.step < 0) return;
     {
         uint32_t limit = s_test.perf_mode ? 180000u : (s_test.about_mode ? 90000u :
-                         (s_test.tail_mode ? 240000u : 360000u));
-        int last = s_test.perf_mode ? 18 : (s_test.about_mode ? 15 : (s_test.tail_mode ? 42 : 74));
+                         (s_test.dlq_mode ? 90000u : (s_test.dlf_mode ? 360000u :
+                         (s_test.tail_mode ? 240000u : 360000u))));
+        int last = s_test.perf_mode ? 18 : (s_test.about_mode ? 15 :
+                   (s_test.dlq_mode ? 17 : (s_test.dlf_mode ? 22 :
+                   (s_test.tail_mode ? 42 : 74))));
         if (s_test.started && s_test.start_ms && now - s_test.start_ms > limit && s_test.step < last) {
             diag_begin("SELFTEST_TIMEOUT"); diag_kv("step", (uint32_t)s_test.step); diag_kv("fails", (uint32_t)s_test.fails);
             diag_kv("tail", (uint32_t)s_test.tail_mode);
-            diag_kv("perf", (uint32_t)s_test.perf_mode); diag_kv("about", (uint32_t)s_test.about_mode); diag_end();
+            diag_kv("perf", (uint32_t)s_test.perf_mode); diag_kv("about", (uint32_t)s_test.about_mode);
+            diag_kv("dlq", (uint32_t)s_test.dlq_mode); diag_kv("dlf", (uint32_t)s_test.dlf_mode); diag_end();
             hb_fs_remove(TEST_MARKER);
             hb_fs_remove(TEST2_MARKER);
             hb_fs_remove(PERF_MARKER);
             hb_fs_remove(ABOUT_MARKER);
+            hb_fs_remove(DLQ_MARKER);
+            hb_fs_remove(DLF_MARKER);
             board_watchdog_reset();
         }
     }
@@ -10835,6 +12090,16 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
         return;
     }
 
+    if (s_test.dlq_mode) {
+        dlqtest_tick(now);
+        return;
+    }
+
+    if (s_test.dlf_mode) {
+        dlftest_tick(now);
+        return;
+    }
+
     if (s_test.about_mode) {
         switch (s_test.step) {
             case 0:
@@ -10853,8 +12118,8 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
                 s_test.step = 2; s_test.wait_until = now + 700u;
                 break;
             case 2: {
-                int semok = about_version_cmp("v0.3.5", BILI_APP_VERSION) > 0 &&
-                            about_version_cmp("v0.3.3", BILI_APP_VERSION) < 0 &&
+                int semok = about_version_cmp("v0.3.6", BILI_APP_VERSION) > 0 &&
+                            about_version_cmp("v0.3.4", BILI_APP_VERSION) < 0 &&
                             about_version_cmp("v" BILI_APP_VERSION, BILI_APP_VERSION) == 0;
                 if (!semok) s_test.fails++;
                 diag_begin("ABOUT_SEMVER"); diag_kv("ok", (uint32_t)semok); diag_end();
@@ -11891,6 +13156,8 @@ static void selftest_start(int mode)
     s_test.tail_mode = mode == 1 ? 1 : 0;
     s_test.perf_mode = mode == 2 ? 1 : 0;
     s_test.about_mode = mode == 3 ? 1 : 0;
+    s_test.dlq_mode = mode == 4 ? 1 : 0;
+    s_test.dlf_mode = mode == 5 ? 1 : 0;
     s_test.last_logged_step = -1;
     s_test.start_ms = hb_time_uptime_ms();
     s_test.wait_until = hb_time_uptime_ms() + 800u;
@@ -11900,6 +13167,8 @@ static void selftest_start(int mode)
     diag_begin("SELFTEST_START"); diag_kv("theme", (uint32_t)s_theme); diag_kv("night", (uint32_t)s_night);
     diag_kv("tail", (uint32_t)s_test.tail_mode); diag_kv("perf", (uint32_t)s_test.perf_mode);
     diag_kv("about", (uint32_t)s_test.about_mode);
+    diag_kv("dlq", (uint32_t)s_test.dlq_mode);
+    diag_kv("dlf", (uint32_t)s_test.dlf_mode);
     diag_kv("batt_mv", hb_battery_voltage_mv());
     diag_kv("charging", (uint32_t)hb_battery_is_charging()); diag_end();
 }
@@ -12129,7 +13398,7 @@ static void nr_ring_drain(void)
 {
     player_t *pl = &s_player;
     for (;;) {
-        uint32_t n = 0;
+        uint32_t n = 0, old_len = 0;
         int got_eof = 0;
         nr_ring_lock();
         if (s_nr_ring_gen == pl->net_gen) {
@@ -12140,13 +13409,11 @@ static void nr_ring_drain(void)
                 uint32_t pos = s_nr_ring_head & NR_RING_MASK;
                 uint32_t first = NR_RING_SIZE - pos;
                 if (first > n) first = n;
-                memcpy(s_stream + pl->buf_len, s_nr_ring + pos, first);
+                old_len = pl->buf_len;
+                memcpy(s_stream + old_len, s_nr_ring + pos, first);
                 if (n > first)
-                    memcpy(s_stream + pl->buf_len + first, s_nr_ring, n - first);
+                    memcpy(s_stream + old_len + first, s_nr_ring, n - first);
                 s_nr_ring_head += n;
-                pl->buf_len += n;
-                pl->bytes_loaded += n;
-                s_force_redraw = 1;
             }
             if (s_nr_ring_head == s_nr_ring_tail && s_nr_ring_eof) {
                 got_eof = 1;
@@ -12157,6 +13424,13 @@ static void nr_ring_drain(void)
             }
         }
         nr_ring_unlock();
+        if (n) {
+            if (s_acache.state == 0) acache_try_start(pl);
+            if (s_acache.state == 1) acache_write(s_stream + old_len, n);
+            pl->buf_len += n;
+            pl->bytes_loaded += n;
+            s_force_redraw = 1;
+        }
         if (got_eof) {
             diag_begin("NET_EOF"); diag_kv("loaded", pl->bytes_loaded); diag_end();
         }
@@ -12541,6 +13815,7 @@ static int bili_prepare_unload(void)
     if (!bg_audio_shutdown()) return 0;
     if (!net_reader_shutdown()) return 0;
     diag1("UNLOAD", "view", (uint32_t)s_view);
+    card_cache_cancel();
     cache_cancel(1);
     if (s_net) {
         for (int k = 0; k < NUM_FEEDS; k++)
@@ -12588,7 +13863,7 @@ void hb_raw_init(int w, int h)
     s_cov_kind = CK_NONE; s_cov_req = 0; s_cov_bvid[0] = 0;
     s_cov_nfail = 0; s_lru_clock = 1;
     for (int i = 0; i < NORMAL_CACHE_SLOTS; i++) s_slot_lru[i] = 0;
-    s_online = 0; s_net_checked = 0; s_pending_load = 0; s_force_redraw = 1;
+    s_online = 0; s_bt_audio_hold = 0; s_net_checked = 0; s_pending_load = 0; s_force_redraw = 1;
     s_prev_down = 0; s_drag_mode = 0; s_moved = 0; s_move_vel = 0;
     s_selftest_active = 0; s_selftest_done = 0;
     s_search_editing = 0; s_search_input[0] = 0; s_search_query[0] = 0; s_ncands = 0;
@@ -12630,6 +13905,7 @@ void hb_raw_init(int w, int h)
 
     rn_register_prepare_unload(bili_prepare_unload);
 
+    s_bt_audio_hold = bluetooth_audio_connected();
     if (!net_try_connect()) {
         diag_begin("NET"); diag_ks("error", s_net_err); diag_end();
     } else {
@@ -12638,13 +13914,18 @@ void hb_raw_init(int w, int h)
         diag_kv("heap_free", hb_os_heap_free()); diag_kv("heap_largest", hb_os_heap_largest());
         diag_kv("batt_mv", hb_battery_voltage_mv()); diag_kv("batt_lvl", hb_battery_level_0_to_15());
         diag_kv("charging", (uint32_t)hb_battery_is_charging()); diag_end();
-        /* Kick the 推荐 request immediately; if Bluetooth is still coming up,
-         * poll_feeds/net_poll_status will pick it up when online. */
-        feed_start_load(FEED_REC, 0);
+        /* Online feeds start in poll_feeds once NanoNET reports ONLINE.  When
+         * headphones are active we deliberately leave Bluetooth to the OS. */
         if (s_logged_in) wbi_prepare();
     }
 
-    if (hb_fs_exists(PERF_MARKER)) {
+    if (hb_fs_exists(DLF_MARKER)) {
+        /* Real 64K cache download + FLAC start run. */
+        selftest_start(5);
+    } else if (hb_fs_exists(DLQ_MARKER)) {
+        /* Focused run for the card-cache badge switch and download quality. */
+        selftest_start(4);
+    } else if (hb_fs_exists(PERF_MARKER)) {
         /* Dedicated audio-playing input latency probe. */
         selftest_start(2);
     } else if (hb_fs_exists(ABOUT_MARKER)) {
@@ -12679,6 +13960,10 @@ void hb_raw_frame(const hb_spoint_t *touch)
     s_ui_frame_ms = now;
     player_lock();
     if (perf_on) perf_frame_begin(frame_t0);
+    if (s_ui_toast[0] && (int32_t)(s_ui_toast_until - now) <= 0) {
+        s_ui_toast[0] = 0;
+        s_force_redraw = 1;
+    }
     if (s_comment_notice[0] && (int32_t)(s_comment_notice_until - now) <= 0) {
         s_comment_notice[0] = 0;
         s_force_redraw = 1;
@@ -12726,6 +14011,7 @@ void hb_raw_frame(const hb_spoint_t *touch)
         upl_cover_poll(now);
         up_level_poll(now);
         cache_poll(now);
+        card_cache_poll(now);
     }
     update_poll();
     /* Local cached playback must keep working with NanoNET unavailable. */
@@ -12757,6 +14043,8 @@ void hb_raw_frame(const hb_spoint_t *touch)
     if (s_view == V_USER) animating = 1;
     if (s_view == V_LOGIN && s_logged_in) animating = 1;
     if (s_cache.active) animating = 1;
+    if (s_ccache.active) animating = 1;
+    if (s_ui_toast[0] && (int32_t)(s_ui_toast_until - now) > 0) animating = 1;
     if (s_prof_msg[0] && (int32_t)(s_prof_msg_until - now) > 0) animating = 1;
     if (s_comment_notice[0] && (int32_t)(s_comment_notice_until - now) > 0) animating = 1;
     uint32_t redraw_gap = (s_view == V_PLAYER && s_player_title_scrolling) ? 80u : 160u;
@@ -12774,6 +14062,11 @@ void hb_raw_frame(const hb_spoint_t *touch)
             partial_draw = 1;
         } else {
             draw_current(rn_fb(), now);
+        }
+        if (s_ui_toast[0] && (int32_t)(s_ui_toast_until - now) > 0) {
+            uint32_t *tfb = rn_fb();
+            gf_rrect_alpha(tfb, 20, 52, 200, 30, 15, 0x000000, 200);
+            gf_text_mid(tfb, 20, 52, 200, 30, s_ui_toast, RN_FONT_SM, 0xFFFFFF);
         }
         did_draw = 1;
         s_force_redraw = 0;

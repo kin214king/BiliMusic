@@ -2,7 +2,7 @@
 
 适用于 **iPod nano 7（第七代）**，通过 **NanoApps + NanoNET + BT PAN** 安装 BiliMusic。
 
-- 适用版本：**BiliMusic v0.3.4（构建 111）**
+- 适用版本：**BiliMusic v0.3.5（构建 112）**
 - 文档日期：2027-01-01
 - 适用电脑：Windows（iTunes / Apple Devices）或 macOS（Finder）
 
@@ -52,7 +52,7 @@
 
 | 文件 | 用途 | 当前下载地址 |
 |---|---|---|
-| `BiliMusic.nanoapp.zip` | BiliMusic 安装包，v0.3.4（构建 111） | [下载](https://github.com/kin214king/BiliMusic/releases/download/v0.3.4/BiliMusic.nanoapp.zip) |
+| `BiliMusic.nanoapp.zip` | BiliMusic 安装包，v0.3.5（构建 112） | [下载](https://github.com/kin214king/BiliMusic/releases/download/v0.3.5/BiliMusic.nanoapp.zip) |
 | `NanoApps-2012-Model.ipsw` | 2012 款 iPod nano 7 的 NanoApps 固件 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2012-Model.ipsw) |
 | `NanoApps-2015-Model.ipsw` | 2015 年中款 iPod nano 7 的 NanoApps 固件 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2015-Model.ipsw) |
 | `NanoApps-disk.zip` | NanoApps 主屏 App、运行库和初始数据 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip) |
@@ -446,7 +446,7 @@ NanoApps 固件更新请按照其官方 Release 说明操作。升级前先备�
 | 播放无损非常卡 | 蓝牙 PAN 吞吐不足 | 保持“自动切换 AAC”开启；或完整缓存后再本地播放 |
 | 拷贝时提示 I/O 错误 | iPod FAT 文件系统可能损坏 | 先备份数据；Windows 可用管理员终端执行 `chkdsk X: /f`，其中 `X` 是 iPod 盘符；或参考 NanoApps 的文件系统修复说明 |
 | 用完电脑后 iPod 卡死 | NanoNET 占用蓝牙期间经过了 USB 磁盘模式 | 每次通过 USB 拷贝文件后先安全弹出、拔线，再重启 iPod，然后打开联网 App |
-| 蓝牙耳机不能用了 | NanoNET 占用蓝牙控制器 | 正常现象；关闭 NanoNET/相关 App 并在设置里重新开关蓝牙 |
+| 蓝牙耳机不能用了 | NanoNET 占用蓝牙控制器 | BiliMusic 启动时若检测到已连接的蓝牙耳机，会保留耳机而不主动连接 BT PAN；需要联网时在首页点「连接网络」（会占用蓝牙），用完可在设置里重新开关蓝牙恢复耳机 |
 | 扫码登录失败 | 网络不稳定或接口风控 | 确认 BT PAN 在线，回到“我的”重新生成二维码后再扫 |
 | 安装或升级后仍运行旧版本 | 没有重启或覆盖到了错误目录 | 安全弹出并重启；确认 `Apps\BiliMusic.nanoapp` 中文件时间与大小已更新 |
 
@@ -454,19 +454,19 @@ NanoApps 固件更新请按照其官方 Release 说明操作。升级前先备�
 
 ## 9. 文件校验（可选）
 
-BiliMusic v0.3.4 压缩包：
+BiliMusic v0.3.5 压缩包：
 
 ```text
 文件：BiliMusic.nanoapp.zip
-大小：204,586 字节
-SHA-256：A8E2718C314EAF5DD9A62FEA350C57AF77A83190A33806C882C68671CB1DCBE9
+大小：213,535 字节
+SHA-256：378673717B866051DA282834BE6C43950CC5C45C8D41A5BB6476B2E6D5A8AC11
 ```
 
 压缩包内 `app.hbapp`：
 
 ```text
-大小：297,572 字节
-SHA-256：8257876E3F0D3DEE71A8803ACDDD49C79A5211E9CBE1C88E4932FE6365534750
+大小：311,108 字节
+SHA-256：DCDCF0CCB096585C057D7BC94E46AB06CF0B2BC9C062B8ED941296C7E1E38536
 ```
 
 Windows PowerShell：
@@ -511,5 +511,5 @@ Get-FileHash .\BiliMusic.nanoapp\app.hbapp -Algorithm SHA256
 - [NanoApps Releases](https://github.com/nfzerox/NanoApps/releases)
 - [NanoNET README](https://github.com/NGF-ME/NanoNET)
 - [NanoNET Releases](https://github.com/NGF-ME/NanoNET/releases)
-- [BiliMusic v0.3.4 Release](https://github.com/kin214king/BiliMusic/releases/tag/v0.3.4)
+- [BiliMusic v0.3.5 Release](https://github.com/kin214king/BiliMusic/releases/tag/v0.3.5)
 - [Apple 机型识别](https://support.apple.com/103823)
