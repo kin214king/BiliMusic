@@ -139,7 +139,27 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define SET_EXP_TITLE_Y    934
 #define SET_EXP_Y          962
 #define SET_ROW_H          62
-#define SET_CONTENT_H      1236
+#define SET_ABOUT_TITLE_Y  1226
+#define SET_ABOUT_Y        1254
+#define SET_CONTENT_H      1408
+
+/* App identity shown in 关于 and used by the GitHub release check.  Keep these
+ * in sync with README.md / the release tag. */
+#define BILI_APP_VERSION   "0.3.4"
+#define BILI_APP_BUILD     111
+#define BILI_REPO_SLUG     "kin214king/BiliMusic"
+#define BILI_UPDATE_API    "https://api.github.com/repos/" BILI_REPO_SLUG "/releases/latest"
+
+/* 关于 page layout (content coordinates before scrolling). */
+#define ABOUT_HERO_Y       60
+#define ABOUT_BTN_Y        184
+#define ABOUT_AUTHOR_TITLE_Y 282
+#define ABOUT_AUTHOR_Y     310
+#define ABOUT_THANKS_TITLE_Y 424
+#define ABOUT_THANKS_Y     452
+#define ABOUT_ROW_H        46
+#define ABOUT_FOOTER_Y     836
+#define ABOUT_CONTENT_H    930
 /* The resident keeps the app arena and aux BSS alive after a Home exit (they
  * are only drained on the next app launch or Home refresh), and calls
  * prepare_unload before freeing/reinitializing them.  A worker started here
@@ -152,6 +172,7 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define TEST_MARKER    "/Data/BiliMusic/.selftest"
 #define TEST2_MARKER   "/Data/BiliMusic/.selftest2"
 #define PERF_MARKER    "/Data/BiliMusic/.imeperf"
+#define ABOUT_MARKER   "/Data/BiliMusic/.abouttest"
 
 #define RN_SCREEN_PIX  (RN_SCREEN_W * RN_SCREEN_H)
 #define COVER_W        216
@@ -188,7 +209,7 @@ void nano_log(const char *fmt, ...) { (void)fmt; }
 #define PERSIST_DATA __attribute__((section(".data")))
 #define DIAG_CAP       8192
 
-enum { V_HOME = 0, V_PLAYER, V_LOGIN, V_THEMES, V_CHANNEL, V_SEARCH, V_COMMENTS, V_USER, V_COMMENT_EDIT, V_CACHE, V_CACHING };
+enum { V_HOME = 0, V_PLAYER, V_LOGIN, V_THEMES, V_CHANNEL, V_SEARCH, V_COMMENTS, V_USER, V_COMMENT_EDIT, V_CACHE, V_CACHING, V_ABOUT };
 enum { CK_NONE = 0, CK_CARD, CK_PLAYER };
 enum {
     PS_IDLE = 0, PS_PLAYURL, PS_BUFFERING, PS_PLAYING,
@@ -426,6 +447,12 @@ static int s_cache_scroll;
 static int s_cache_manage;               /* 我的缓存: show per-row delete buttons */
 static int s_cache_delete_idx = -1;      /* pending delete confirmation (-1 = none) */
 static int s_themes_scroll;
+static int s_about_scroll;
+/* 检查更新 (GitHub Releases): 0 idle, 1 checking, 2 up-to-date, 3 newer, 4 failed */
+static int s_upd_req;
+static int s_upd_state;
+static char s_upd_tag[32];
+static char s_upd_err[48];
 static int s_cache_return_view = V_LOGIN;
 
 typedef struct {
@@ -8654,6 +8681,27 @@ static void draw_themes(uint32_t *fb, uint32_t now)
         gf_text_right(fb, 104, ey + 6 + oy, 118, 18, limtxt, RN_FONT_MD, p->accent);
     }
 
+    /* 关于：About page + GitHub release check. */
+    gf_text(fb, 16, SET_ABOUT_TITLE_Y + oy, 180, "关于", RN_FONT_MD, p->accent, false);
+    gf_rrect(fb, 16, SET_ABOUT_Y + oy, 208, 124, 12, p->card, 1, p->border);
+    int ay = SET_ABOUT_Y;
+    gf_text(fb, 28, ay + 6 + oy, 150, "关于 BiliMusic", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, ay + 28 + oy, 160, "版本、作者与致谢", RN_FONT_XS, p->muted, false);
+    gf_text_right(fb, 160, ay + 6 + oy, 52, 18, "›", RN_FONT_MD, p->accent);
+    gf_rect(fb, 28, ay + SET_ROW_H + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    ay += SET_ROW_H;
+    gf_text(fb, 28, ay + 6 + oy, 150, "检查更新", RN_FONT_MD, p->ink, false);
+    gf_text(fb, 28, ay + 28 + oy, 160, "从 GitHub Releases 检查", RN_FONT_XS, p->muted, false);
+    {
+        const char *ut = "›";
+        if (s_upd_state == 1) ut = "检查中…";
+        else if (s_upd_state == 2) ut = "已是最新";
+        else if (s_upd_state == 3) ut = "可更新";
+        else if (s_upd_state == 4) ut = "检查失败";
+        gf_text_right(fb, 104, ay + 6 + oy, 108, 18, ut, RN_FONT_XS,
+                      s_upd_state == 3 ? p->accent : p->muted);
+    }
+
     /* fixed header last: scrolling content slides underneath it */
     gf_rect(fb, 0, 0, RN_SCREEN_W, 48, p->bg);
     if (p->skeuo_header) gf_vgrad(fb, 0, 0, RN_SCREEN_W, 48, p->header_top, p->header_bot);
@@ -8697,6 +8745,272 @@ static void draw_themes(uint32_t *fb, uint32_t now)
         gf_append(usedbuf, sizeof usedbuf, " · 超出上限后停止缓存");
         gf_text_mid(fb, x, y + 174, w, 16, usedbuf, RN_FONT_XS, p->muted);
     }
+}
+
+/* ======================================================================== */
+/* 关于 + GitHub Releases 检查更新                                          */
+/* ======================================================================== */
+typedef struct {
+    const char *name;
+    const char *note;
+} about_credit_t;
+
+static const about_credit_t k_about_credits[] = {
+    { "Folio 7 / Reader Next", "wxhwxhwxh2002 · 自绘与主题" },
+    { "NanoNCM", "NGF-ME · 客户端与播放思路" },
+    { "NanoApps", "nfzerox · 固件与 SDK" },
+    { "NanoNET / BT PAN", "NGF-ME 及贡献者 · 网络服务" },
+    { "Helix AAC", "RealNetworks · 定点解码" },
+    { "Project Nayuki", "二维码生成库" },
+    { "DeepKey", "CopyDeep · 九键输入法" },
+    { "bilibili-API-collect", "SocialSisterYi · 接口文档" },
+};
+#define ABOUT_CREDIT_COUNT ((int)(sizeof k_about_credits / sizeof k_about_credits[0]))
+
+/* Parse one numeric part and skip to the next '.'; a leading 'v' is stripped by
+ * the caller.  Suffixes such as "-rc1" are ignored. */
+static int about_ver_part(const char **pp)
+{
+    const char *p = *pp;
+    int n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (*p - '0');
+        p++;
+    }
+    while (*p && *p != '.') p++;
+    if (*p == '.') p++;
+    *pp = p;
+    return n;
+}
+
+static int about_version_cmp(const char *a, const char *b)
+{
+    if (*a == 'v' || *a == 'V') a++;
+    if (*b == 'v' || *b == 'V') b++;
+    for (int i = 0; i < 3; i++) {
+        int pa = about_ver_part(&a);
+        int pb = about_ver_part(&b);
+        if (pa != pb) return pa > pb ? 1 : -1;
+    }
+    return 0;
+}
+
+static const char *update_err_text(int code)
+{
+    switch (code) {
+        case NN_ERR_TIMEOUT: return "请求超时";
+        case NN_ERR_DNS:     return "域名解析失败";
+        case NN_ERR_CONNECT: return "TLS 连接失败";
+        case NN_ERR_NONET:   return "无网络连接";
+        case NN_ERR_TOOBIG:  return "响应过大";
+        case NN_ERR_NOMEM:   return "设备内存不足";
+        case NN_ERR_BUSY:    return "网络请求繁忙";
+        default:             return "网络请求失败";
+    }
+}
+
+static void update_fail(const char *msg)
+{
+    s_upd_state = 4;
+    gf_copy(s_upd_err, sizeof s_upd_err, msg ? msg : "");
+    diag_begin("UPDATE_CHECK");
+    diag_ks("result", "fail");
+    diag_ks("err", s_upd_err);
+    diag_end();
+}
+
+static void update_start(uint32_t now)
+{
+    (void)now;
+    if (s_upd_state == 1) return;
+    s_upd_tag[0] = 0;
+    s_upd_err[0] = 0;
+    if (!s_net) {
+        update_fail("NanoNET 未连接");
+        s_force_redraw = 1;
+        return;
+    }
+    static const char hdr[] =
+        "Accept: application/vnd.github+json\r\n"
+        "User-Agent: BiliMusic/" BILI_APP_VERSION "\r\n"
+        "X-GitHub-Api-Version: 2022-11-28\r\n";
+    nn_http_opts_t o;
+    memset(&o, 0, sizeof o);
+    o.timeout_ms = 15000;
+    o.max_body = 32u * 1024u;
+    s_upd_req = s_net->req_http("GET", BILI_UPDATE_API, hdr, NULL, 0, &o);
+    if (s_upd_req <= 0) {
+        s_upd_req = 0;
+        update_fail("无法发起网络请求");
+    } else {
+        s_upd_state = 1;
+        diag_begin("UPDATE_CHECK");
+        diag_ks("result", "start");
+        diag_ks("current", BILI_APP_VERSION);
+        diag_end();
+    }
+    s_force_redraw = 1;
+}
+
+static void update_poll(void)
+{
+    if (s_upd_state != 1) return;
+    if (!s_net || s_upd_req <= 0) {
+        if (s_net && s_upd_req > 0) s_net->req_free(s_upd_req);
+        s_upd_req = 0;
+        update_fail("网络连接已断开");
+        s_force_redraw = 1;
+        return;
+    }
+    const char *body = NULL;
+    uint32_t len = 0;
+    int status = 0;
+    nn_req_state_t st = s_net->req_poll(s_upd_req, &body, &len, &status);
+    if (st == NN_REQ_PENDING) return;
+    int id = s_upd_req;
+    s_upd_req = 0;
+    if (st == NN_REQ_DONE && status == 200 && body && len > 0) {
+        char tag[40];
+        tag[0] = 0;
+        if (jr_str(body, body + len, "tag_name", tag, sizeof tag) && tag[0]) {
+            gf_copy(s_upd_tag, sizeof s_upd_tag, tag);
+            if (about_version_cmp(tag, BILI_APP_VERSION) > 0) {
+                s_upd_state = 3;
+                diag_begin("UPDATE_CHECK");
+                diag_ks("result", "newer");
+                diag_ks("tag", s_upd_tag);
+                diag_end();
+            } else {
+                s_upd_state = 2;
+                diag_begin("UPDATE_CHECK");
+                diag_ks("result", "latest");
+                diag_ks("tag", s_upd_tag);
+                diag_end();
+            }
+        } else {
+            update_fail("响应格式异常");
+        }
+    } else if (st == NN_REQ_FAILED) {
+        update_fail(update_err_text(status));
+    } else if (st == NN_REQ_DONE) {
+        if (status == 404) {
+            update_fail("仓库暂无 Release");
+        } else if (status == 403 || status == 429) {
+            update_fail("GitHub 限流，请稍后重试");
+        } else {
+            char msg[48];
+            gf_copy(msg, sizeof msg, "GitHub 返回 ");
+            gf_append_u32(msg, sizeof msg, (uint32_t)(status < 0 ? 0 : status));
+            update_fail(msg);
+        }
+    } else {
+        update_fail("请求已取消");
+    }
+    if (s_net && id > 0) s_net->req_free(id);
+    s_force_redraw = 1;
+}
+
+static void about_clamp_scroll(void)
+{
+    int maxs = ABOUT_CONTENT_H - RN_SCREEN_H;
+    if (maxs < 0) maxs = 0;
+    if (s_about_scroll < 0) s_about_scroll = 0;
+    if (s_about_scroll > maxs) s_about_scroll = maxs;
+}
+
+static void draw_about(uint32_t *fb, uint32_t now)
+{
+    const bili_palette_t *p = pal();
+    (void)now;
+    about_clamp_scroll();
+    gf_rect(fb, 0, 0, RN_SCREEN_W, RN_SCREEN_H, p->bg);
+    int oy = -s_about_scroll;
+
+    /* App card: icon tile + name + version pill. */
+    gf_rrect(fb, 16, ABOUT_HERO_Y + oy, 208, 112, 14,
+             gf_mix(p->card, p->accent, 6), 1, p->border);
+    gf_rrect(fb, 26, ABOUT_HERO_Y + 14 + oy, 46, 46, 11, p->accent, 0, 0);
+    gf_icon_play(fb, 49, ABOUT_HERO_Y + 37 + oy, 9, p->accent_ink);
+    gf_text(fb, 84, ABOUT_HERO_Y + 11 + oy, 130, "BiliMusic", RN_FONT_XL, p->ink, false);
+    gf_text(fb, 84, ABOUT_HERO_Y + 37 + oy, 130, "iPod nano 7 客户端", RN_FONT_XS, p->muted, true);
+    gf_rrect(fb, 28, ABOUT_HERO_Y + 82 + oy, 148, 22, 11, p->bg, 1, p->border);
+    {
+        char verbuf[48];
+        verbuf[0] = 0;
+        gf_copy(verbuf, sizeof verbuf, "版本 v" BILI_APP_VERSION " · 构建 ");
+        gf_append_u32(verbuf, sizeof verbuf, BILI_APP_BUILD);
+        gf_text_mid(fb, 28, ABOUT_HERO_Y + 82 + oy, 148, 22, verbuf, RN_FONT_XS, p->accent);
+    }
+
+    /* Check-for-updates button + status lines. */
+    int checking = (s_upd_state == 1);
+    gf_rrect(fb, 16, ABOUT_BTN_Y + oy, 208, 44, 12,
+             checking ? p->card : p->accent, 1, checking ? p->border : p->accent);
+    gf_text_mid(fb, 16, ABOUT_BTN_Y + oy, 208, 44, checking ? "正在检查…" : "检查更新",
+                RN_FONT_MD, checking ? p->muted : p->accent_ink);
+    {
+        char l1[80], l2[80];
+        l1[0] = l2[0] = 0;
+        switch (s_upd_state) {
+            case 0:
+                gf_copy(l1, sizeof l1, "通过 GitHub Releases 检查更新");
+                break;
+            case 1:
+                gf_copy(l1, sizeof l1, "正在连接 GitHub…");
+                break;
+            case 2:
+                gf_copy(l1, sizeof l1, "已是最新版本");
+                break;
+            case 3:
+                gf_copy(l1, sizeof l1, "发现新版本 ");
+                gf_append(l1, sizeof l1, s_upd_tag);
+                gf_copy(l2, sizeof l2, "请到 GitHub Releases 下载安装包");
+                break;
+            case 4:
+                gf_copy(l1, sizeof l1, "检查失败");
+                gf_copy(l2, sizeof l2, s_upd_err);
+                break;
+            default:
+                break;
+        }
+        gf_text(fb, 24, 236 + oy, 192, l1, RN_FONT_XS,
+                s_upd_state == 3 ? p->accent : p->muted, true);
+        if (l2[0]) gf_text(fb, 24, 254 + oy, 192, l2, RN_FONT_XS, p->muted, true);
+    }
+
+    /* Author / collaborator. */
+    gf_text(fb, 16, ABOUT_AUTHOR_TITLE_Y + oy, 180, "作者", RN_FONT_MD, p->accent, false);
+    gf_rrect(fb, 16, ABOUT_AUTHOR_Y + oy, 208, 98, 12, p->card, 1, p->border);
+    gf_text(fb, 28, ABOUT_AUTHOR_Y + 10 + oy, 180, "kin214king", RN_FONT_LG, p->ink, false);
+    gf_text(fb, 28, ABOUT_AUTHOR_Y + 33 + oy, 180, "作者 · 维护与开发", RN_FONT_XS, p->muted, false);
+    gf_rect(fb, 28, ABOUT_AUTHOR_Y + 50 + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    gf_text(fb, 28, ABOUT_AUTHOR_Y + 56 + oy, 184, "Deepseek-一只爱吃大白饭的鱼",
+            RN_FONT_XS, p->ink, true);
+    gf_text(fb, 28, ABOUT_AUTHOR_Y + 76 + oy, 180, "协作 · 代码、界面与文档", RN_FONT_XS, p->muted, false);
+
+    /* Acknowledgements card. */
+    gf_text(fb, 16, ABOUT_THANKS_TITLE_Y + oy, 180, "致谢", RN_FONT_MD, p->accent, false);
+    gf_rrect(fb, 16, ABOUT_THANKS_Y + oy, 208, ABOUT_ROW_H * ABOUT_CREDIT_COUNT, 12,
+             p->card, 1, p->border);
+    for (int i = 0; i < ABOUT_CREDIT_COUNT; i++) {
+        int ry = ABOUT_THANKS_Y + i * ABOUT_ROW_H;
+        gf_text(fb, 28, ry + 4 + oy, 184, k_about_credits[i].name, RN_FONT_SM, p->ink, true);
+        gf_text(fb, 28, ry + 22 + oy, 184, k_about_credits[i].note, RN_FONT_XS, p->muted, true);
+        if (i + 1 < ABOUT_CREDIT_COUNT)
+            gf_rect(fb, 28, ry + ABOUT_ROW_H - 1 + oy, 192, 1, gf_mix(p->bg, p->border, 85));
+    }
+
+    /* Footer. */
+    gf_text_mid(fb, 16, ABOUT_FOOTER_Y + oy, 208, 16, "本应用为非官方第三方客户端", RN_FONT_XS, p->muted);
+    gf_text_mid(fb, 16, ABOUT_FOOTER_Y + 18 + oy, 208, 16, "与哔哩哔哩 / Bilibili 无关联", RN_FONT_XS, p->muted);
+    gf_text_mid(fb, 16, ABOUT_FOOTER_Y + 36 + oy, 208, 16, "github.com/kin214king/BiliMusic", RN_FONT_XS, p->muted);
+    gf_text_mid(fb, 16, ABOUT_FOOTER_Y + 54 + oy, 208, 16, "自有代码以 MIT 许可发布", RN_FONT_XS, p->muted);
+
+    /* fixed header last: scrolling content slides underneath it */
+    gf_rect(fb, 0, 0, RN_SCREEN_W, 48, p->bg);
+    if (p->skeuo_header) gf_vgrad(fb, 0, 0, RN_SCREEN_W, 48, p->header_top, p->header_bot);
+    gf_icon_back(fb, 24, 24, p->header_ink);
+    gf_text(fb, 48, 12, 170, "关于", RN_FONT_XL, p->header_ink, false);
 }
 
 static void draw_search_header(uint32_t *fb, const bili_palette_t *p, uint32_t now)
@@ -9085,6 +9399,7 @@ static void draw_current(uint32_t *fb, uint32_t now)
         case V_PLAYER: draw_player(fb, now); break;
         case V_LOGIN:  draw_login(fb, now); break;
         case V_THEMES: draw_themes(fb, now); break;
+        case V_ABOUT:  draw_about(fb, now); break;
         case V_CHANNEL: draw_channel(fb, now); break;
         case V_SEARCH: draw_search(fb, now); break;
         case V_COMMENTS: draw_comments(fb, now); break;
@@ -9615,6 +9930,35 @@ static void handle_tap(int x, int y, uint32_t now)
                 s_force_redraw = 1;
                 return;
             }
+            int ay = SET_ABOUT_Y;
+            if (cy >= ay && cy < ay + SET_ROW_H && x >= 16 && x < 224) {
+                s_about_scroll = 0;
+                s_view = V_ABOUT;
+                s_force_redraw = 1;
+                return;
+            }
+            ay += SET_ROW_H;
+            if (cy >= ay && cy < ay + SET_ROW_H && x >= 16 && x < 224) {
+                update_start(now);
+                s_force_redraw = 1;
+                return;
+            }
+            break;
+        }
+        case V_ABOUT: {
+            if (y < 48 && x < 56) {
+                s_view = V_THEMES;
+                s_force_redraw = 1;
+                return;
+            }
+            {
+                int by = ABOUT_BTN_Y - s_about_scroll;
+                if (x >= 16 && x < 224 && y >= by && y < by + 44) {
+                    update_start(now);
+                    s_force_redraw = 1;
+                    return;
+                }
+            }
             break;
         }
         case V_CACHING: {
@@ -9896,6 +10240,29 @@ static void handle_pointer(int x, int y, int down, uint32_t now)
         s_prev_down = down;
         return;
     }
+    if (s_view == V_ABOUT) {
+        if (down && !s_prev_down) {
+            s_press_x = x; s_press_y = y; s_moved = 0; s_drag_mode = 0; s_last_y = y;
+            s_force_redraw = 1;
+        } else if (down && s_prev_down) {
+            int dy = y - s_press_y, ady = gf_abs(dy);
+            if (ady > s_moved) s_moved = ady;
+            if (s_moved > 8 && s_press_y >= 44) {
+                s_about_scroll -= (y - s_last_y);
+                about_clamp_scroll();
+                s_drag_mode = 1;
+                s_force_redraw = 1;
+            }
+            s_last_y = y;
+        } else if (!down && s_prev_down) {
+            if (s_moved <= 10 && !s_drag_mode)
+                handle_tap(s_press_x, s_press_y, now);
+            s_drag_mode = 0;
+            s_force_redraw = 1;
+        }
+        s_prev_down = down;
+        return;
+    }
     if (down && !s_prev_down) {
         s_press_x = x; s_press_y = y; s_moved = 0; s_drag_mode = 0;
         s_last_x = x; s_last_y = y; s_last_move_ms = now; s_move_vel = 0;
@@ -9977,6 +10344,7 @@ typedef struct {
     int fav_added;
     int tail_mode;       /* short focused run (.selftest2) */
     int perf_mode;       /* audio-playing input latency run (.imeperf) */
+    int about_mode;      /* About page + update check run (.abouttest) */
     int last_logged_step;
     int follow_initial;
     int follow_toggled;
@@ -10403,15 +10771,17 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
 {
     if (!s_selftest_active || s_test.step < 0) return;
     {
-        uint32_t limit = s_test.perf_mode ? 180000u : (s_test.tail_mode ? 240000u : 360000u);
-        int last = s_test.perf_mode ? 18 : (s_test.tail_mode ? 42 : 74);
+        uint32_t limit = s_test.perf_mode ? 180000u : (s_test.about_mode ? 90000u :
+                         (s_test.tail_mode ? 240000u : 360000u));
+        int last = s_test.perf_mode ? 18 : (s_test.about_mode ? 15 : (s_test.tail_mode ? 42 : 74));
         if (s_test.started && s_test.start_ms && now - s_test.start_ms > limit && s_test.step < last) {
             diag_begin("SELFTEST_TIMEOUT"); diag_kv("step", (uint32_t)s_test.step); diag_kv("fails", (uint32_t)s_test.fails);
             diag_kv("tail", (uint32_t)s_test.tail_mode);
-            diag_kv("perf", (uint32_t)s_test.perf_mode); diag_end();
+            diag_kv("perf", (uint32_t)s_test.perf_mode); diag_kv("about", (uint32_t)s_test.about_mode); diag_end();
             hb_fs_remove(TEST_MARKER);
             hb_fs_remove(TEST2_MARKER);
             hb_fs_remove(PERF_MARKER);
+            hb_fs_remove(ABOUT_MARKER);
             board_watchdog_reset();
         }
     }
@@ -10462,6 +10832,130 @@ static void selftest_tick(uint32_t now, int *x, int *y, int *down)
 
     if (s_test.perf_mode) {
         imeperf_tick(now);
+        return;
+    }
+
+    if (s_test.about_mode) {
+        switch (s_test.step) {
+            case 0:
+                /* Wait for NanoNET (BT PAN may still be coming up), then show
+                 * the bottom of the settings page. */
+                if (!s_net && now - s_test.t0 < 30000u) break;
+                s_view = V_THEMES;
+                s_themes_scroll = SET_CONTENT_H - RN_SCREEN_H;
+                settings_clamp_scroll();
+                s_about_scroll = 0;
+                s_test.step = 1; s_test.wait_until = now + 600u;
+                break;
+            case 1:
+                draw_current(rn_fb(), now);
+                test_shot("about01_settings");
+                s_test.step = 2; s_test.wait_until = now + 700u;
+                break;
+            case 2: {
+                int semok = about_version_cmp("v0.3.5", BILI_APP_VERSION) > 0 &&
+                            about_version_cmp("v0.3.3", BILI_APP_VERSION) < 0 &&
+                            about_version_cmp("v" BILI_APP_VERSION, BILI_APP_VERSION) == 0;
+                if (!semok) s_test.fails++;
+                diag_begin("ABOUT_SEMVER"); diag_kv("ok", (uint32_t)semok); diag_end();
+                selftest_tap(120, SET_ABOUT_Y + SET_ROW_H + 30 - s_themes_scroll);
+                s_test.t0 = now;
+                s_test.step = 3; s_test.wait_until = now + 700u;
+                break;
+            }
+            case 3:
+                if (s_upd_state == 1 && now - s_test.t0 < 25000u) break;
+                if (s_upd_state == 1) {
+                    if (s_net && s_upd_req > 0) s_net->req_free(s_upd_req);
+                    s_upd_req = 0;
+                    update_fail("等待超时");
+                }
+                if (s_upd_state != 2) s_test.fails++;
+                draw_current(rn_fb(), now);
+                test_shot("about02_settings_check");
+                diag_begin("ABOUT_CHECK");
+                diag_kv("state", (uint32_t)s_upd_state);
+                diag_ks("tag", s_upd_tag);
+                diag_ks("err", s_upd_err);
+                diag_end();
+                s_test.step = 4; s_test.wait_until = now + 700u;
+                break;
+            case 4:
+                selftest_tap(120, SET_ABOUT_Y + 30 - s_themes_scroll);
+                s_test.step = 5; s_test.wait_until = now + 700u;
+                break;
+            case 5:
+                draw_current(rn_fb(), now);
+                test_shot("about03_about_top");
+                s_test.step = 6; s_test.wait_until = now + 600u;
+                break;
+            case 6:
+                selftest_tap(120, ABOUT_BTN_Y + 22);
+                s_test.t0 = now;
+                s_test.step = 7; s_test.wait_until = now + 700u;
+                break;
+            case 7:
+                if (s_upd_state == 1 && now - s_test.t0 < 25000u) break;
+                if (s_upd_state == 1) {
+                    if (s_net && s_upd_req > 0) s_net->req_free(s_upd_req);
+                    s_upd_req = 0;
+                    update_fail("等待超时");
+                }
+                if (s_upd_state != 2) s_test.fails++;
+                draw_current(rn_fb(), now);
+                test_shot("about04_about_latest");
+                s_test.step = 8; s_test.wait_until = now + 600u;
+                break;
+            case 8:
+                /* Synthetic newer release: visual check of the "new version"
+                 * branch without depending on a real future release. */
+                s_upd_state = 3;
+                gf_copy(s_upd_tag, sizeof s_upd_tag, "v9.9.9");
+                draw_current(rn_fb(), now);
+                test_shot("about05_update_found");
+                s_test.step = 9; s_test.wait_until = now + 600u;
+                break;
+            case 9:
+                /* Synthetic failure: visual check of the error branch. */
+                s_upd_state = 4;
+                gf_copy(s_upd_err, sizeof s_upd_err, "GitHub 限流，请稍后重试");
+                draw_current(rn_fb(), now);
+                test_shot("about06_update_error");
+                s_test.step = 10; s_test.wait_until = now + 600u;
+                break;
+            case 10:
+                s_upd_state = 2;
+                s_upd_tag[0] = 0;
+                s_upd_err[0] = 0;
+                s_force_redraw = 1;
+                selftest_drag(120, 390, 120, 130, 8);
+                s_test.step = 11; s_test.wait_until = now + 900u;
+                break;
+            case 11:
+                draw_current(rn_fb(), now);
+                test_shot("about07_about_credits");
+                s_test.step = 12; s_test.wait_until = now + 600u;
+                break;
+            case 12:
+                selftest_drag(120, 390, 120, 130, 8);
+                s_test.step = 13; s_test.wait_until = now + 900u;
+                break;
+            case 13:
+                draw_current(rn_fb(), now);
+                test_shot("about08_about_bottom");
+                diag_begin("ABOUT_TEST_DONE"); diag_kv("fails", (uint32_t)s_test.fails);
+                diag_kv("scroll", (uint32_t)s_about_scroll);
+                diag_kv("state", (uint32_t)s_upd_state); diag_ks("tag", s_upd_tag); diag_end();
+                hb_fs_remove(ABOUT_MARKER);
+                s_test.step = 14; s_test.wait_until = now + 2500u;
+                break;
+            case 14:
+                if (now >= s_test.wait_until) board_watchdog_reset();
+                break;
+            default:
+                s_test.step = -1;
+                break;
+        }
         return;
     }
 
@@ -11396,6 +11890,7 @@ static void selftest_start(int mode)
     s_test.started = 1;
     s_test.tail_mode = mode == 1 ? 1 : 0;
     s_test.perf_mode = mode == 2 ? 1 : 0;
+    s_test.about_mode = mode == 3 ? 1 : 0;
     s_test.last_logged_step = -1;
     s_test.start_ms = hb_time_uptime_ms();
     s_test.wait_until = hb_time_uptime_ms() + 800u;
@@ -11404,6 +11899,7 @@ static void selftest_start(int mode)
     s_wake_poke_ms = hb_time_uptime_ms();
     diag_begin("SELFTEST_START"); diag_kv("theme", (uint32_t)s_theme); diag_kv("night", (uint32_t)s_night);
     diag_kv("tail", (uint32_t)s_test.tail_mode); diag_kv("perf", (uint32_t)s_test.perf_mode);
+    diag_kv("about", (uint32_t)s_test.about_mode);
     diag_kv("batt_mv", hb_battery_voltage_mv());
     diag_kv("charging", (uint32_t)hb_battery_is_charging()); diag_end();
 }
@@ -12054,6 +12550,7 @@ static int bili_prepare_unload(void)
         if (s_qr_poll_req > 0) { s_net->req_free(s_qr_poll_req); s_qr_poll_req = 0; }
         if (s_nav_req > 0) { s_net->req_free(s_nav_req); s_nav_req = 0; }
         if (s_wbi_time_req > 0) { s_net->req_free(s_wbi_time_req); s_wbi_time_req = 0; }
+        if (s_upd_req > 0) { s_net->req_free(s_upd_req); s_upd_req = 0; }
     }
     player_stop();
     powerhook_remove();
@@ -12114,6 +12611,7 @@ void hb_raw_init(int w, int h)
     s_prof_upl_req = 0; s_prof_follow_req = 0; s_upl_cov_req = 0; s_upl_cov_idx = -1;
     s_prof_level = -1; s_prof_following = 0; s_prof_vip = 0; s_prof_vip_label[0] = 0; s_prof_av_state = 0; s_prof_bn_state = 0;
     s_prof_msg[0] = 0; s_prof_msg_until = 0; s_user_return_view = V_HOME; s_themes_return = V_HOME;
+    s_about_scroll = 0; s_upd_req = 0; s_upd_state = 0; s_upd_tag[0] = 0; s_upd_err[0] = 0;
     s_nuploads = 0; s_upl_state = 0; s_upl_scroll = 0; s_upl_retry = 0; s_upl_clock = 0;
     s_up_req = 0; s_up_level = -1; s_up_mid[0] = 0;
     s_fav_folder_req = s_fav_list_req = s_fav_deal_req = 0; s_fav_fid[0] = 0;
@@ -12149,6 +12647,9 @@ void hb_raw_init(int w, int h)
     if (hb_fs_exists(PERF_MARKER)) {
         /* Dedicated audio-playing input latency probe. */
         selftest_start(2);
+    } else if (hb_fs_exists(ABOUT_MARKER)) {
+        /* Focused About page + GitHub update-check run. */
+        selftest_start(3);
     } else if (hb_fs_exists(TEST2_MARKER)) {
         /* Short focused run: ASMR partition + long-video seek + search back + themes. */
         selftest_start(1);
@@ -12226,6 +12727,7 @@ void hb_raw_frame(const hb_spoint_t *touch)
         up_level_poll(now);
         cache_poll(now);
     }
+    update_poll();
     /* Local cached playback must keep working with NanoNET unavailable. */
     poll_player(now);
     pump_player(now);

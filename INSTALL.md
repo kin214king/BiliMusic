@@ -2,7 +2,7 @@
 
 适用于 **iPod nano 7（第七代）**，通过 **NanoApps + NanoNET + BT PAN** 安装 BiliMusic。
 
-- 适用版本：**BiliMusic v0.3.3（构建 110）**
+- 适用版本：**BiliMusic v0.3.4（构建 111）**
 - 文档日期：2027-01-01
 - 适用电脑：Windows（iTunes / Apple Devices）或 macOS（Finder）
 
@@ -52,7 +52,7 @@
 
 | 文件 | 用途 | 当前下载地址 |
 |---|---|---|
-| `BiliMusic.nanoapp.zip` | BiliMusic 安装包，v0.3.3（构建 110） | [下载](https://github.com/kin214king/BiliMusic/releases/download/v0.3.3/BiliMusic.nanoapp.zip) |
+| `BiliMusic.nanoapp.zip` | BiliMusic 安装包，v0.3.4（构建 111） | [下载](https://github.com/kin214king/BiliMusic/releases/download/v0.3.4/BiliMusic.nanoapp.zip) |
 | `NanoApps-2012-Model.ipsw` | 2012 款 iPod nano 7 的 NanoApps 固件 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2012-Model.ipsw) |
 | `NanoApps-2015-Model.ipsw` | 2015 年中款 iPod nano 7 的 NanoApps 固件 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2015-Model.ipsw) |
 | `NanoApps-disk.zip` | NanoApps 主屏 App、运行库和初始数据 | [下载](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip) |
@@ -454,19 +454,19 @@ NanoApps 固件更新请按照其官方 Release 说明操作。升级前先备�
 
 ## 9. 文件校验（可选）
 
-BiliMusic v0.3.3 压缩包：
+BiliMusic v0.3.4 压缩包：
 
 ```text
 文件：BiliMusic.nanoapp.zip
-大小：201,139 字节
-SHA-256：8666905D660EDCC3B4F14311E9C8BFF343E9A05EB75312253763670CF3132AA3
+大小：204,586 字节
+SHA-256：A8E2718C314EAF5DD9A62FEA350C57AF77A83190A33806C882C68671CB1DCBE9
 ```
 
 压缩包内 `app.hbapp`：
 
 ```text
-大小：291,260 字节
-SHA-256：E99B2ABD48342ADAABB25B06D7F78EADAF6C1167EBC7FEB5C2334A7FAACEDD57
+大小：297,572 字节
+SHA-256：8257876E3F0D3DEE71A8803ACDDD49C79A5211E9CBE1C88E4932FE6365534750
 ```
 
 Windows PowerShell：
@@ -511,5 +511,5 @@ Get-FileHash .\BiliMusic.nanoapp\app.hbapp -Algorithm SHA256
 - [NanoApps Releases](https://github.com/nfzerox/NanoApps/releases)
 - [NanoNET README](https://github.com/NGF-ME/NanoNET)
 - [NanoNET Releases](https://github.com/NGF-ME/NanoNET/releases)
-- [BiliMusic v0.3.3 Release](https://github.com/kin214king/BiliMusic/releases/tag/v0.3.3)
+- [BiliMusic v0.3.4 Release](https://github.com/kin214king/BiliMusic/releases/tag/v0.3.4)
 - [Apple 机型识别](https://support.apple.com/103823)
