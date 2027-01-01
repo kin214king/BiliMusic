@@ -294,6 +294,33 @@ static int lock_digits_total(const ime_t9_state_t *s)
     return total;
 }
 
+/* Pinyin chosen so far: every locked syllable, then the highlighted option
+ * for the segment currently being edited.  `consumed` receives the number of
+ * raw T9 digits those letters cover. */
+static int resolved_prefix(const ime_t9_state_t *s, char *out, int cap,
+                           int *consumed)
+{
+    int used = 0;
+    int digits = 0;
+    if (cap <= 0) {
+        if (consumed) *consumed = 0;
+        return 0;
+    }
+    for (int i = 0; i < s->lock_count; i++) {
+        const char *py = s->lock_py[i];
+        while (*py && used < cap - 1) out[used++] = *py++;
+        digits += s->lock_digits[i];
+    }
+    if (s->sel_active) {
+        const char *py = s->sel_py;
+        while (*py && used < cap - 1) out[used++] = *py++;
+        digits += s->sel_digits;
+    }
+    out[used] = 0;
+    if (consumed) *consumed = digits;
+    return used;
+}
+
 static void add_opt(ime_t9_state_t *s, const char *opt)
 {
     if (s->opt_count >= IME_T9_MAX_OPTS) return;
@@ -407,6 +434,17 @@ static void lookup_candidates(ime_t9_state_t *s, const char *raw, int raw_len,
             append_index_candidate(s, idx);
         }
     }
+    /* Once the user has locked/selected a pinyin (or started typing the next
+     * syllable), the complete digit string may not match any whole-word entry
+     * yet.  Keep the resolved pinyin usable in that state instead of letting
+     * candidates disappear. */
+    if (s->cand_count == 0 && prefix[0]) {
+        for (int idx = 0; idx < s_entries && s->cand_count < IME_T9_MAX_CANDS; idx++) {
+            uint64_t py = s_py_packed[idx];
+            if (!pinyin_has_prefix(py, prefix)) continue;
+            append_index_candidate(s, idx);
+        }
+    }
 }
 
 static void rebuild(ime_t9_state_t *s)
@@ -441,24 +479,9 @@ static void rebuild(ime_t9_state_t *s)
     }
 
     char prefix[80];
-    prefix[0] = 0;
-    int plen = 0;
-    for (int i = 0; i < s->lock_count; i++) {
-        int n = (int)strlen(s->lock_py[i]);
-        if (plen + n >= (int)sizeof prefix) break;
-        memcpy(prefix + plen, s->lock_py[i], (size_t)n);
-        plen += n;
-        prefix[plen] = 0;
-    }
-    if (s->sel_active && consumed < s->raw_len &&
-        consumed + s->sel_digits <= s->raw_len) {
-        int n = (int)strlen(s->sel_py);
-        if (plen + n < (int)sizeof prefix) {
-            memcpy(prefix + plen, s->sel_py, (size_t)n);
-            plen += n;
-            prefix[plen] = 0;
-        }
-    }
+    int prefix_digits = 0;
+    resolved_prefix(s, prefix, (int)sizeof prefix, &prefix_digits);
+    (void)prefix_digits;
     lookup_candidates(s, s->raw, s->raw_len,
                       sig_from_digits(s->raw, s->raw_len), prefix);
 }
@@ -468,26 +491,32 @@ void ime_t9_preview(const ime_t9_state_t *s, char *out, int cap)
     if (cap <= 0) return;
     out[0] = 0;
     if (cap < 2 || s->raw_len == 0) return;
-    int used = 0;
+    /* Show the predicted word's pinyin when there is a candidate. */
     if (s->cand_count > 0) {
         const char *py = s->cand_py[0];
+        int used = 0;
         while (*py && used < cap - 1) out[used++] = *py++;
         out[used] = 0;
         return;
     }
-    int consumed = 0;
+    /* No candidate yet: expose the pinyin chosen so far (locked syllables and
+     * the highlighted option), never the internal T9 digit buffer.  Raw digits
+     * in a pinyin field made the input look broken and prevented word lookup
+     * when a syllable was split or followed by another segment. */
+    int used = 0;
     for (int i = 0; i < s->lock_count; i++) {
         const char *py = s->lock_py[i];
         while (*py && used < cap - 1) out[used++] = *py++;
-        consumed += s->lock_digits[i];
     }
-    if (s->sel_active && consumed + s->sel_digits <= s->raw_len) {
+    if (s->sel_active) {
         const char *py = s->sel_py;
         while (*py && used < cap - 1) out[used++] = *py++;
-        consumed += s->sel_digits;
     }
-    for (int i = consumed; i < s->raw_len && used < cap - 1; i++)
-        out[used++] = s->raw[i];
+    if (used == 0 && s->opt_count > 0) {
+        int idx = (s->opt_sel >= 0 && s->opt_sel < s->opt_count) ? s->opt_sel : 0;
+        const char *py = s->opts[idx];
+        while (*py && used < cap - 1) out[used++] = *py++;
+    }
     out[used] = 0;
 }
 

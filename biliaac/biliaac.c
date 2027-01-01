@@ -951,6 +951,7 @@ static void ime_ensure(void)
     uint32_t t0 = hb_time_uptime_ms();
     ime_ui_init(&s_ime, IME_MODE_ZH);
     ime_ui_set_zh_layout(&s_ime, s_zh9 ? IME_ZH_LAYOUT_9 : IME_ZH_LAYOUT_26);
+    ime_ui_set_style(&s_ime, s_night ? IME_STYLE_DARK : IME_STYLE_LIGHT);
     s_ime_ready = 1;
     diag_begin("IME_INIT");
     diag_kv("ms", hb_time_uptime_ms() - t0);
@@ -9510,8 +9511,20 @@ static void handle_tap(int x, int y, uint32_t now)
                 }
             }
             if (cy >= SET_MODE_Y && cy <= SET_MODE_Y + 38) {
-                if (x >= 20 && x < 120) { s_night = 0; prefs_save(); s_force_redraw = 1; return; }
-                if (x >= 120 && x <= 220) { s_night = 1; prefs_save(); s_force_redraw = 1; return; }
+                if (x >= 20 && x < 120) {
+                    s_night = 0;
+                    if (s_ime_ready) ime_ui_set_style(&s_ime, IME_STYLE_LIGHT);
+                    prefs_save();
+                    s_force_redraw = 1;
+                    return;
+                }
+                if (x >= 120 && x <= 220) {
+                    s_night = 1;
+                    if (s_ime_ready) ime_ui_set_style(&s_ime, IME_STYLE_DARK);
+                    prefs_save();
+                    s_force_redraw = 1;
+                    return;
+                }
             }
             int gy = SET_GENERAL_Y;
             if (cy >= gy && cy < gy + 60 && x >= 16 && x < 224) {

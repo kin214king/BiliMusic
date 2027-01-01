@@ -82,7 +82,9 @@ int  ime_t9_lock_current(ime_t9_state_t *s);
 int  ime_t9_next_page(ime_t9_state_t *s);
 int  ime_t9_page_count(const ime_t9_state_t *s);
 
-/* Pending visual text (pinyin or raw digits), UTF-8/ASCII, NUL-terminated. */
+/* Pending visual text: pinyin letters only, never raw T9 digits.  Shows the
+ * first candidate's pinyin, else the locked/selected pinyin, else the first
+ * syllable option. */
 void ime_t9_preview(const ime_t9_state_t *s, char *out, int cap);
 
 /* Commit one candidate (0-based index in the current candidate array). */

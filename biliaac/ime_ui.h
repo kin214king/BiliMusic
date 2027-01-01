@@ -27,6 +27,8 @@
 #define IME_MODE_EN 1
 #define IME_ZH_LAYOUT_9  0
 #define IME_ZH_LAYOUT_26 1
+#define IME_STYLE_DARK   0
+#define IME_STYLE_LIGHT  1
 
 #define IME_EVENT_NONE      0
 #define IME_EVENT_TEXT      1
@@ -53,6 +55,7 @@ typedef struct {
 typedef struct {
     ime_t9_state_t t9;
     ime_py26_state_t py26;
+    int style;                /* IME_STYLE_DARK or IME_STYLE_LIGHT */
     int mode;                 /* IME_MODE_ZH or IME_MODE_EN */
     int zh_layout;            /* IME_ZH_LAYOUT_9 or IME_ZH_LAYOUT_26 */
     int zh_page;              /* 0 letters, 1 numbers, 2 more symbols */
@@ -68,6 +71,8 @@ typedef struct {
 } ime_ui_t;
 
 void ime_ui_init(ime_ui_t *ui, int mode);
+int  ime_ui_style(const ime_ui_t *ui);
+void ime_ui_set_style(ime_ui_t *ui, int style);
 int  ime_ui_mode(const ime_ui_t *ui);
 void ime_ui_set_mode(ime_ui_t *ui, int mode);
 int  ime_ui_zh_layout(const ime_ui_t *ui);

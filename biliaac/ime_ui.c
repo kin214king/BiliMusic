@@ -8,15 +8,47 @@
 #include "ime_ui.h"
 #include "ime_globe_icon.h"
 
-#define C_BG        0x1c1c1e
-#define C_KEY       0x3a3a3c
-#define C_KEY_DIM   0x2c2c2e
-#define C_TEXT      0xf2f2f7
-#define C_MUTED     0x98989f
-#define C_ACCENT    0x0a84ff
-#define C_GREEN     0x30d158
-#define C_SELECT    0x48484a
-#define C_LINE      0x2c2c2e
+typedef struct {
+    uint32_t bg;
+    uint32_t key;
+    uint32_t key_dim;
+    uint32_t text;
+    uint32_t muted;
+    uint32_t accent;
+    uint32_t green;
+    uint32_t select;
+    uint32_t line;
+    uint32_t accent_fg;
+} ime_colors_t;
+
+/* Dark is the original 2026 keyboard palette.  Light follows the supplied
+ * iOS-style reference: gray board, white keys, near-black glyphs and a
+ * blue action key. */
+static const ime_colors_t k_ime_dark = {
+    0x1c1c1e, 0x3a3a3c, 0x2c2c2e, 0xf2f2f7, 0x98989f,
+    0x0a84ff, 0x30d158, 0x48484a, 0x2c2c2e, 0xf2f2f7
+};
+static const ime_colors_t k_ime_light = {
+    0xe3e5e6, 0xffffff, 0xedeff1, 0x111214, 0x6b7078,
+    0x2d6fe8, 0x16713a, 0xf6f8fa, 0xc9ccd0, 0xffffff
+};
+static const ime_colors_t *g_ime_colors = &k_ime_dark;
+
+#define C_BG        (g_ime_colors->bg)
+#define C_KEY       (g_ime_colors->key)
+#define C_KEY_DIM   (g_ime_colors->key_dim)
+#define C_TEXT      (g_ime_colors->text)
+#define C_MUTED     (g_ime_colors->muted)
+#define C_ACCENT    (g_ime_colors->accent)
+#define C_GREEN     (g_ime_colors->green)
+#define C_SELECT    (g_ime_colors->select)
+#define C_LINE      (g_ime_colors->line)
+#define C_ACCENT_FG (g_ime_colors->accent_fg)
+
+static void ime_select_style(const ime_ui_t *ui)
+{
+    g_ime_colors = (ui && ui->style == IME_STYLE_LIGHT) ? &k_ime_light : &k_ime_dark;
+}
 
 #define ZH_X0       4
 #define ZH_XSTEP    47
@@ -270,7 +302,7 @@ static void draw_zh_letters(ime_ui_t *ui, uint32_t *fb)
         int x = ZH_X0 + 4 * ZH_XSTEP;
         int y = ZH_Y0 + 2 * ZH_YSTEP;
         int h = ZH_H + ZH_YSTEP;
-        draw_key(fb, x, y, ZH_W, h, "确认", RN_FONT_MD, C_KEY_DIM, C_TEXT);
+        draw_key(fb, x, y, ZH_W, h, "搜索", RN_FONT_MD, C_KEY_DIM, C_TEXT);
     }
 
     draw_lang_key(fb, 0, 3);
@@ -310,7 +342,7 @@ static void draw_zh_numbers(ime_ui_t *ui, uint32_t *fb)
         int x = ZH_X0 + 4 * ZH_XSTEP;
         int y = ZH_Y0 + ZH_YSTEP;
         int h = ZH_H + 2 * ZH_YSTEP;
-        draw_key(fb, x, y, ZH_W, h, "确认", RN_FONT_MD, C_ACCENT, C_TEXT);
+        draw_key(fb, x, y, ZH_W, h, "搜索", RN_FONT_MD, C_ACCENT, C_ACCENT_FG);
     }
 
     draw_lang_key(fb, 0, 3);
@@ -350,7 +382,7 @@ static void draw_zh_more(ime_ui_t *ui, uint32_t *fb)
         int x = ZH_X0 + 4 * ZH_XSTEP;
         int y = ZH_Y0 + 2 * ZH_YSTEP;
         int h = ZH_H + ZH_YSTEP;
-        draw_key(fb, x, y, ZH_W, h, "确认", RN_FONT_MD, C_ACCENT, C_TEXT);
+        draw_key(fb, x, y, ZH_W, h, "搜索", RN_FONT_MD, C_ACCENT, C_ACCENT_FG);
     }
 }
 
@@ -361,6 +393,7 @@ static void draw_en_symbols(ime_ui_t *ui, uint32_t *fb, int pinyin);
 void ime_ui_draw_zh(ime_ui_t *ui, uint32_t *fb, uint32_t now)
 {
     (void)now;
+    ime_select_style(ui);
     if (ui->zh_layout == IME_ZH_LAYOUT_26) {
         panel_background(fb, IME_PANEL_Y);
         if (ui->q_page == 0) draw_py26_strip(ui, fb);
@@ -383,6 +416,7 @@ void ime_ui_draw_zh(ime_ui_t *ui, uint32_t *fb, uint32_t now)
  * ZH_Y0 are deliberately left untouched. */
 void ime_ui_draw_zh_strip(ime_ui_t *ui, uint32_t *fb)
 {
+    ime_select_style(ui);
     int h = ZH_Y0 - IME_PANEL_Y;
     gf_rect(fb, 14, IME_PANEL_Y, RN_SCREEN_W - 28, 14, C_BG);
     gf_rect(fb, 0, IME_PANEL_Y + 14, RN_SCREEN_W, h - 14, C_BG);
@@ -428,7 +462,7 @@ static void draw_en_bottom(ime_ui_t *ui, uint32_t *fb, int pinyin)
     gf_text_right(fb, EN_SPACE_X, y + EN_KEY_H - 13, EN_SPACE_W - 5, 12,
                   pinyin ? "拼" : "A", RN_FONT_XS, C_MUTED);
     gf_rrect(fb, EN_ACTION_X, y, EN_ACTION_W, EN_KEY_H, 7, C_ACCENT, 0, 0);
-    draw_arrow_up(fb, EN_ACTION_X + EN_ACTION_W / 2, y + EN_KEY_H / 2, C_TEXT);
+    draw_arrow_up(fb, EN_ACTION_X + EN_ACTION_W / 2, y + EN_KEY_H / 2, C_ACCENT_FG);
 }
 
 static void draw_en_letters(ime_ui_t *ui, uint32_t *fb, int pinyin)
@@ -498,6 +532,7 @@ static void draw_en_symbols(ime_ui_t *ui, uint32_t *fb, int pinyin)
 void ime_ui_draw_en(ime_ui_t *ui, uint32_t *fb, uint32_t now)
 {
     (void)now;
+    ime_select_style(ui);
     panel_background(fb, IME_EN_TOP);
     if (ui->q_page == 0) draw_en_letters(ui, fb, 0);
     else draw_en_symbols(ui, fb, 0);
@@ -506,6 +541,7 @@ void ime_ui_draw_en(ime_ui_t *ui, uint32_t *fb, uint32_t now)
 void ime_ui_init(ime_ui_t *ui, int mode)
 {
     memset(ui, 0, sizeof *ui);
+    ui->style = IME_STYLE_DARK;
     ui->mode = (mode == IME_MODE_EN) ? IME_MODE_EN : IME_MODE_ZH;
     ui->zh_layout = IME_ZH_LAYOUT_9;
     ui->zh_page = 0;
@@ -515,6 +551,13 @@ void ime_ui_init(ime_ui_t *ui, int mode)
     ime_t9_reset(&ui->t9);
     ime_py26_reset(&ui->py26);
     ime_t9_ensure_index();
+}
+
+int ime_ui_style(const ime_ui_t *ui) { return ui ? ui->style : IME_STYLE_DARK; }
+
+void ime_ui_set_style(ime_ui_t *ui, int style)
+{
+    if (ui) ui->style = (style == IME_STYLE_LIGHT) ? IME_STYLE_LIGHT : IME_STYLE_DARK;
 }
 
 int ime_ui_mode(const ime_ui_t *ui) { return ui->mode; }
