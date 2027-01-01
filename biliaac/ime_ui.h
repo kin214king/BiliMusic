@@ -64,6 +64,9 @@ typedef struct {
     int punct_i;              /* ，。？！ cycle */
     int hash_i;               /* # @ ¥ cycle */
     int ascii_punct_i;        /* . , : cycle */
+    int punct_open;           /* 9-key Chinese punctuation picker is open */
+    int punct_page;           /* 0 = primary row, 1 = more punctuation */
+    int punct_half;           /* 1 = half-width punctuation forms */
     uint32_t punct_t0;
     uint32_t hash_t0;
     uint32_t ascii_punct_t0;

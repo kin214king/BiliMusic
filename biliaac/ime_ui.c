@@ -191,6 +191,12 @@ static void draw_chevron_down(uint32_t *fb, int cx, int cy, uint32_t rgb)
     gf_line(fb, cx, cy + 3, cx + 5, cy - 2, 2, rgb);
 }
 
+static void draw_chevron_left(uint32_t *fb, int cx, int cy, uint32_t rgb)
+{
+    gf_line(fb, cx + 3, cy - 6, cx - 3, cy, 2, rgb);
+    gf_line(fb, cx - 3, cy, cx + 3, cy + 6, 2, rgb);
+}
+
 static void draw_key(uint32_t *fb, int x, int y, int w, int h, const char *label,
                      rn_font_size_t font, uint32_t fill, uint32_t fg)
 {
@@ -237,10 +243,79 @@ static void panel_background(uint32_t *fb, int top)
     gf_rect(fb, 0, RN_SCREEN_H - 14, RN_SCREEN_W, 14, C_BG);
 }
 
+/* iOS-style punctuation bar for the nine-key Chinese keyboard.  It replaces
+ * the pinyin/candidate rows while open and never commits anything until the
+ * user picks an item. */
+static const char *const k_punct_full0[10] = {
+    "。", "?", "!", "……", "~", "#", "半", "：", "、", "'"
+};
+static const char *const k_punct_half0[10] = {
+    ".", "?", "!", "...", "~", "#", "全", ":", ",", "'"
+};
+static const char *const k_punct_full1[10] = {
+    "，", "；", "“", "”", "（", "）", "《", "》", "【", "】"
+};
+static const char *const k_punct_half1[10] = {
+    ",", ";", "\"", "\"", "(", ")", "<", ">", "[", "]"
+};
+
+static const char *const *punct_items(const ime_ui_t *ui)
+{
+    if (ui->punct_page == 0)
+        return ui->punct_half ? k_punct_half0 : k_punct_full0;
+    return ui->punct_half ? k_punct_half1 : k_punct_full1;
+}
+
+static int punct_slot_w(int i) { return i == 3 ? 26 : 20; }
+
+static int punct_item_x(int i)
+{
+    int x = 6;
+    for (int j = 0; j < i; j++) x += punct_slot_w(j);
+    return x;
+}
+
+static void draw_punct_bar(ime_ui_t *ui, uint32_t *fb)
+{
+    const char *const *items = punct_items(ui);
+    for (int i = 0; i < 10; i++) {
+        rn_font_size_t font = (i == 3 && ui->punct_page == 0) ? RN_FONT_SM : RN_FONT_MD;
+        gf_text_mid(fb, punct_item_x(i), 216, punct_slot_w(i), 40, items[i], font, C_TEXT);
+    }
+    if (ui->punct_page == 0) draw_chevron_down(fb, 223, 236, C_TEXT);
+    else draw_chevron_left(fb, 223, 236, C_TEXT);
+}
+
+static void tap_punct_bar(ime_ui_t *ui, int x, ime_event_t *ev)
+{
+    if (x >= 212) {
+        ui->punct_page = ui->punct_page ? 0 : 1;
+        return;
+    }
+    for (int i = 0; i < 10; i++) {
+        int sx = punct_item_x(i);
+        if (x < sx || x >= sx + punct_slot_w(i)) continue;
+        if (ui->punct_page == 0 && i == 6) {
+            ui->punct_half = !ui->punct_half;
+            return;
+        }
+        const char *text = punct_items(ui)[i];
+        commit_text_event(ui, text, ev);
+        ui->punct_open = 0;
+        ui->punct_page = 0;
+        ui->punct_half = 0;
+        return;
+    }
+}
+
 static void draw_cn_strip(ime_ui_t *ui, uint32_t *fb)
 {
     ime_t9_state_t *s = &ui->t9;
     if (ui->zh_page != 0) return;
+    if (ui->punct_open) {
+        draw_punct_bar(ui, fb);
+        return;
+    }
 
     if (s->opt_count > 0) {
         int win = pinyin_window(s);
@@ -571,6 +646,9 @@ void ime_ui_set_zh_layout(ime_ui_t *ui, int layout)
     ui->zh_page = 0;
     ui->q_page = 0;
     ui->q_shift = 0;
+    ui->punct_open = 0;
+    ui->punct_page = 0;
+    ui->punct_half = 0;
     ime_t9_reset(&ui->t9);
     ime_py26_reset(&ui->py26);
 }
@@ -583,6 +661,9 @@ void ime_ui_set_mode(ime_ui_t *ui, int mode)
     ui->zh_page = 0;
     ui->q_page = 0;
     ui->q_shift = 0;
+    ui->punct_open = 0;
+    ui->punct_page = 0;
+    ui->punct_half = 0;
     ime_t9_reset(&ui->t9);
     ime_py26_reset(&ui->py26);
 }
@@ -599,6 +680,9 @@ void ime_ui_reset_composition(ime_ui_t *ui)
     ui->zh_page = 0;
     ui->q_page = 0;
     ui->q_shift = 0;
+    ui->punct_open = 0;
+    ui->punct_page = 0;
+    ui->punct_half = 0;
 }
 
 int ime_ui_composing(const ime_ui_t *ui)
@@ -627,6 +711,9 @@ static void switch_to_en(ime_ui_t *ui, ime_event_t *ev)
     ui->zh_page = 0;
     ui->q_page = 0;
     ui->q_shift = 0;
+    ui->punct_open = 0;
+    ui->punct_page = 0;
+    ui->punct_half = 0;
     ime_t9_reset(&ui->t9);
     ime_py26_reset(&ui->py26);
     ev->type = IME_EVENT_LANG;
@@ -641,6 +728,9 @@ static void switch_to_zh(ime_ui_t *ui, ime_event_t *ev)
     ui->zh_page = 0;
     ui->q_page = 0;
     ui->q_shift = 0;
+    ui->punct_open = 0;
+    ui->punct_page = 0;
+    ui->punct_half = 0;
     ime_t9_reset(&ui->t9);
     ime_py26_reset(&ui->py26);
     ev->type = IME_EVENT_LANG;
@@ -698,11 +788,17 @@ void ime_ui_tap_zh(ime_ui_t *ui, int x, int y, uint32_t now, ime_event_t *ev)
 
     if (ui->zh_page == 0) {
         if (y < ZH_Y0) {
-            if (y < ZH_CAND_Y) tap_pinyin_row(ui, x, y, ev);
+            if (ui->punct_open) tap_punct_bar(ui, x, ev);
+            else if (y < ZH_CAND_Y) tap_pinyin_row(ui, x, y, ev);
             else tap_candidate_row(ui, x, y, ev);
             return;
         }
     }
+
+    /* Any keyboard key below the punctuation bar closes it first.  The
+     * punctuation key itself toggles: when the bar was open it only closes. */
+    int punct_was_open = ui->punct_open;
+    if (punct_was_open) ui->punct_open = 0;
 
     int in_rows = y >= ZH_Y0 && y < ZH_Y0 + 4 * ZH_YSTEP - (ZH_YSTEP - ZH_H);
     if (!in_rows) return;
@@ -750,11 +846,11 @@ void ime_ui_tap_zh(ime_ui_t *ui, int x, int y, uint32_t now, ime_event_t *ev)
             return;
         }
         if (row == 0 && col == 1) {
-            static const char * const punct[4] = { "，", "。", "？", "！" };
-            if (now - ui->punct_t0 > 900u) ui->punct_i = 0;
-            commit_text_event(ui, punct[ui->punct_i & 3], ev);
-            ui->punct_i = (ui->punct_i + 1) & 3;
-            ui->punct_t0 = now;
+            if (!punct_was_open) {
+                ui->punct_open = 1;
+                ui->punct_page = 0;
+                ui->punct_half = 0;
+            }
             return;
         }
         if (row == 1 && col == 0) {
